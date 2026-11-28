@@ -19,6 +19,7 @@
 #include <set>
 #include <unordered_map>
 #include <mutex>
+#include <sstream>
 
 #include "ppsspp_config.h"
 
@@ -776,6 +777,60 @@ void SetInputMapping(int btn, const MultiInputMapping &key, bool replace) {
 	}
 }
 
+#if !PPSSPP_PLATFORM(WINDOWS) && !PPSSPP_PLATFORM(ANDROID) && !PPSSPP_PLATFORM(IOS)
+// DavPSP: default controls for the R36S and similar handhelds, the same as DavPSP's controls.ini.
+// Buttons not listed here have no mapping.
+static const char *const davpspDefaultControls =
+	"[ControlMapping]\n"
+	"Up = 10-19\n"
+	"Down = 10-20\n"
+	"Left = 10-21\n"
+	"Right = 10-22\n"
+	"Circle = 10-189\n"
+	"Cross = 10-190\n"
+	"Square = 10-188\n"
+	"Triangle = 10-191\n"
+	"Start = 10-197\n"
+	"L = 10-193\n"
+	"R = 10-192\n"
+	"An.Up = 10-4003\n"
+	"An.Down = 10-4002\n"
+	"An.Left = 10-4001\n"
+	"An.Right = 10-4000\n"
+	"Unthrottle = 1-61\n"
+	"Pause = 10-196:10-191\n"
+	"Save State = 10-196:10-4010\n"
+	"Load State = 10-196:10-4008\n"
+	"Select = 10-196\n";
+
+// Same parsing as LoadFromIni(), from the built-in text above. Caller holds g_controllerMapLock.
+static void SetDavPSPDefaultKeyMap() {
+	IniFile file;
+	std::istringstream stream(davpspDefaultControls);
+	file.Load(stream);
+	Section *controls = file.GetOrCreateSection("ControlMapping");
+	for (size_t i = 0; i < ARRAY_SIZE(psp_button_names); i++) {
+		std::string value;
+		controls->Get(psp_button_names[i].name, &value);
+		if (value.empty())
+			continue;
+
+		std::vector<std::string> mappings;
+		SplitString(value, ',', mappings);
+		for (size_t j = 0; j < mappings.size(); j++) {
+			MultiInputMapping input = MultiInputMapping::FromConfigString(mappings[j]);
+			if (input.empty())
+				continue;
+			SetInputMapping(psp_button_names[i].key, input, false);
+			for (auto mapping : input.mappings) {
+				g_seenDeviceIds.insert(mapping.deviceId);
+			}
+		}
+	}
+	UpdateNativeMenuKeys();
+}
+#endif
+
 void RestoreDefault() {
 	std::lock_guard<std::recursive_mutex> guard(g_controllerMapLock);
 	g_controllerMap.clear();
@@ -809,8 +864,8 @@ void RestoreDefault() {
 #elif PPSSPP_PLATFORM(IOS)
 	SetDefaultKeyMap(DEFAULT_MAPPING_IOS_PAD, false);
 #else
-	SetDefaultKeyMap(DEFAULT_MAPPING_KEYBOARD, true);
-	SetDefaultKeyMap(DEFAULT_MAPPING_PAD, false);
+	// DavPSP: built-in handheld mapping instead of the keyboard and generic pad defaults.
+	SetDavPSPDefaultKeyMap();
 #endif
 }
 

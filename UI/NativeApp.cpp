@@ -202,8 +202,8 @@ Path boot_filename;
 
 // This is called before NativeInit so we do a little bit of initialization here.
 void NativeGetAppInfo(std::string *app_dir_name, std::string *app_nice_name, bool *landscape, std::string *version) {
-	*app_nice_name = "PPSSPP";
-	*app_dir_name = "ppsspp";
+	*app_nice_name = "DavPSP";
+	*app_dir_name = "davpsp";
 	*landscape = true;
 	*version = PPSSPP_GIT_VERSION;
 
@@ -480,7 +480,8 @@ void NativeInit(int argc, const char *argv[], const char *savegame_dir, const ch
 	else // Just in case
 		config = "./config";
 
-	g_Config.memStickDirectory = Path(config) / "ppsspp";
+	// DavPSP: own config folder, ~/.config/davpsp
+	g_Config.memStickDirectory = Path(config) / "davpsp";
 	g_Config.flash0Directory = File::GetExeDirectory() / "assets/flash0";
 	if (getenv("HOME") != nullptr) {
 		g_Config.defaultCurrentDirectory = Path(getenv("HOME"));
