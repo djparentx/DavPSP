@@ -797,7 +797,6 @@ static const char *const davpspDefaultControls =
 	"An.Down = 10-4002\n"
 	"An.Left = 10-4001\n"
 	"An.Right = 10-4000\n"
-	"Unthrottle = 1-61\n"
 	"Pause = 10-196:10-191\n"
 	"Save State = 10-196:10-4010\n"
 	"Load State = 10-196:10-4008\n"
