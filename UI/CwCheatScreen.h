@@ -78,6 +78,8 @@ private:
 	uint64_t fileCheckHash_ = 0;
 
 	std::shared_ptr<http::Request> download_;
+	UI::Choice *downloadChoice_ = nullptr;
+	double downloadStart_ = 0.0;
 
 	std::string errorMessage_;
 	NoticeLevel errorLevel_ = NoticeLevel::ERROR;
