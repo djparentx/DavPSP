@@ -10,4 +10,7 @@ set(ALL_SOURCE_FILES
 add_library(naett STATIC ${ALL_SOURCE_FILES})
 if(WIN32)
 	target_link_libraries(naett winhttp)
+elseif(UNIX AND NOT APPLE AND NOT ANDROID)
+	find_package(CURL REQUIRED)
+	target_link_libraries(naett CURL::libcurl)
 endif()
