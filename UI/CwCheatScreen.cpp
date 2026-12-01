@@ -23,6 +23,7 @@
 #include "Common/Data/Encoding/Utf8.h"
 #include "Common/File/FileUtil.h"
 #include "Common/StringUtils.h"
+#include "Common/TimeUtil.h"
 #include "Common/System/System.h"
 #include "Common/System/Request.h"
 #include "Common/UI/PopupScreens.h"
@@ -119,7 +120,12 @@ void CwCheatScreen::CreateSettingsViews(UI::ViewGroup *leftColumn) {
 	std::string title = StringFromFormat(cw->T_cstr("Import from %s"), "PSP/Cheats/cheat.db");
 
 	leftColumn->Add(new Choice(title))->OnClick.Handle(this, &CwCheatScreen::OnImportCheat);
-	leftColumn->Add(new Choice(cw->T("Download cheats")))->OnClick.Handle(this, &CwCheatScreen::OnDownloadCheats);
+	downloadChoice_ = leftColumn->Add(new Choice(cw->T("Download cheats")));
+	downloadChoice_->OnClick.Handle(this, &CwCheatScreen::OnDownloadCheats);
+	if (download_) {
+		downloadChoice_->SetEnabled(false);
+		downloadChoice_->SetText(cw->T("Downloading..."));
+	}
 	leftColumn->Add(new Choice(mm->T("Browse"), ImageID("I_FOLDER_OPEN")))->OnClick.Handle(this, &CwCheatScreen::OnImportBrowse);
 
 	leftColumn->Add(new ItemHeader(di->T("Options")));
@@ -226,14 +232,25 @@ void CwCheatScreen::update() {
 		fileCheckCounter_ = 0;
 	}
 
-	if (download_ && download_->Done()) {
+	if (download_ && !download_->Done()) {
+		// Show that the download is alive: percent if the size is known, otherwise elapsed seconds.
+		if (downloadChoice_) {
+			auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+			const float p = download_->Progress();
+			std::string text(cw->T("Downloading..."));
+			if (p > 0.011f && p <= 1.0f) {
+				text += StringFromFormat(" %d%%", (int)(p * 100.0f));
+			} else {
+				text += StringFromFormat(" %ds", (int)(time_now_d() - downloadStart_));
+			}
+			downloadChoice_->SetText(text);
+		}
+	} else if (download_) {
 		const Path tmpPath = download_->OutFile();
 		const Path finalPath = GetGlobalCheatFilePath();
-		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
 		if (!download_->IsCancelled() && !download_->Failed() && download_->ResultCode() == 200 && File::Exists(tmpPath) && File::Rename(tmpPath, finalPath)) {
-			errorLevel_ = NoticeLevel::SUCCESS;
-			errorMessage_ = cw->T("Downloaded cheat database");
-			errorDetails_ = GetFriendlyPath(finalPath);
+			// Auto-import this game's cheats from the new database (sets the result notice).
+			ImportAndReport(finalPath);
 		} else {
 			File::Delete(tmpPath, true);
 			auto di = GetI18NCategory(I18NCat::DIALOG);
@@ -357,7 +374,13 @@ void CwCheatScreen::OnDownloadCheats(UI::EventParams &params) {
 	const Path tmpPath = finalPath.WithExtraExtension(".tmp");
 	download_ = g_DownloadManager.StartDownload(
 		"https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/master/cheat.db",
-		tmpPath, http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, nullptr, "cheatdb");
+		tmpPath, http::RequestFlags::ProgressBar, nullptr, "cheatdb");
+	downloadStart_ = time_now_d();
+	if (downloadChoice_) {
+		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+		downloadChoice_->SetEnabled(false);
+		downloadChoice_->SetText(cw->T("Downloading..."));
+	}
 }
 
 bool CwCheatScreen::ImportCheats(const Path &cheatFile, int *cheatsFound) {
