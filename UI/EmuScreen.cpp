@@ -410,7 +410,7 @@ void EmuScreen::bootComplete() {
 		}
 
 		if (g_Config.bGfxDebugOutput) {
-			g_OSD.Show(OSDType::MESSAGE_WARNING, "WARNING: GfxDebugOutput is enabled via ppsspp.ini. Things may be slow.", 10.0f);
+			g_OSD.Show(OSDType::MESSAGE_WARNING, "WARNING: GfxDebugOutput is enabled via davpsp.ini. Things may be slow.", 10.0f);
 		}
 	}
 #endif

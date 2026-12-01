@@ -229,12 +229,12 @@ void DeveloperToolsScreen::CreateGeneralTab(UI::LinearLayout *list) {
 
 	auto di = GetI18NCategory(I18NCat::DIALOG);
 	// Reuse strings to the max, heh.
-	list->Add(new Choice(ApplySafeSubstitutions("%1: ppsspp.ini", di->T("Copy to clipboard"))))->OnClick.Add([=](UI::EventParams &) {
+	list->Add(new Choice(ApplySafeSubstitutions("%1: davpsp.ini", di->T("Copy to clipboard"))))->OnClick.Add([=](UI::EventParams &) {
 		auto di = GetI18NCategory(I18NCat::DIALOG);
 		std::string configStr = g_Config.GetConfigAsString();
 		if (!configStr.empty()) {
 			System_CopyStringToClipboard(configStr);
-			g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions(di->T("Copied to clipboard: %1"), "ppsspp.ini"), 0.0f, "copyToClip");
+			g_OSD.Show(OSDType::MESSAGE_INFO, ApplySafeSubstitutions(di->T("Copied to clipboard: %1"), "davpsp.ini"), 0.0f, "copyToClip");
 		}
 	});
 }

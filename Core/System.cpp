@@ -150,7 +150,7 @@ static Path SymbolMapFilename(const Path &currentFilename, const char *ext) {
 	// can't fail, definitely exists if it gets this far
 	File::GetFileInfo(currentFilename, &info);
 	if (info.isDirectory) {
-		return currentFilename / (std::string(".ppsspp-symbols") + ext);
+		return currentFilename / (std::string(".davpsp-symbols") + ext);
 	}
 	return currentFilename.WithReplacedExtension(ext);
 };

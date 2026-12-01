@@ -51,7 +51,7 @@ struct InstanceInfo {
 	uint8_t total;
 };
 
-#define ID_SHM_NAME "/PPSSPP_ID"
+#define ID_SHM_NAME "/DAVPSP_ID"
 
 static bool UpdateInstanceCounter(void (*callback)(volatile InstanceInfo *)) {
 #if PPSSPP_PLATFORM(WINDOWS)
@@ -126,7 +126,7 @@ void InitInstanceCounter() {
 	int gran = sysInfo.dwAllocationGranularity ? sysInfo.dwAllocationGranularity : 0x10000;
 	BUF_SIZE = (BUF_SIZE + gran - 1) & ~(gran - 1);
 
-	mapLock = CreateMutex(nullptr, FALSE, L"PPSSPP_ID_mutex");
+	mapLock = CreateMutex(nullptr, FALSE, L"DAVPSP_ID_mutex");
 
 	hIDMapFile = CreateFileMapping(
 		INVALID_HANDLE_VALUE,    // use paging file
