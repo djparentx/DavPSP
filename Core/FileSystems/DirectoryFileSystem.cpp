@@ -920,7 +920,7 @@ std::vector<PSPFileInfo> DirectoryFileSystem::GetDirListing(std::string_view pat
 					if (entry.name.size() > 2 && !startsWithNoCase(entry.name, gameID)) {
 						continue;
 					}
-				} else if (file.name == "GAME" || file.name == "TEXTURES" || file.name == "PPSSPP_STATE" || file.name == "PLUGINS" || file.name == "SYSTEM" || equalsNoCase(file.name, "Cheats")) {
+				} else if (file.name == "GAME" || file.name == "TEXTURES" || file.name == "DAVPSP_STATE" || file.name == "PLUGINS" || file.name == "SYSTEM" || equalsNoCase(file.name, "Cheats")) {
 					// The game scans these folders on startup which can take time. Skip them.
 					continue;
 				}

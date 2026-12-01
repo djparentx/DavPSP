@@ -2451,7 +2451,7 @@ static u32 sceIoDopen(const char *path) {
 	if (!strcmp(path, "ms0:/PSP") || !strcmp(path, "ms0:")) {
 		static const char *const pspFolderBlacklist[] = {
 			"CHEATS",
-			"PPSSPP_STATE",
+			"DAVPSP_STATE",
 			"PLUGINS",
 			"SYSTEM",
 			"SCREENSHOT",
