@@ -139,7 +139,7 @@ static void ResetBaseline(Clock::time_point now) {
 	frameTimeCount = 0;
 	emuCpuStartMs = EmuCpuMs();
 	rendClockAtStart = g_renderClock.load(std::memory_order_relaxed);
-	rendCpuStartMs = rendClockAtStart >= 0 ? ThreadCpuMs(rendClockAtStart) : -1.0;
+	rendCpuStartMs = rendClockAtStart != -1 ? ThreadCpuMs(rendClockAtStart) : -1.0;
 	g_presentNs.store(0, std::memory_order_relaxed);
 	g_presentMaxNs.store(0, std::memory_order_relaxed);
 	g_presentCount.store(0, std::memory_order_relaxed);
@@ -335,8 +335,8 @@ void OnHostFrame() {
 
 	// Render thread CPU usage, time per presented frame
 	const unsigned int presents = g_presentCount.load(std::memory_order_relaxed);
-	const double rendNowMs = rendClock >= 0 ? ThreadCpuMs(rendClock) : -1.0;
-	if (rendClock >= 0 && rendNowMs >= 0.0 && rendCpuStartMs >= 0.0 && rendNowMs >= rendCpuStartMs) {
+	const double rendNowMs = rendClock != -1 ? ThreadCpuMs(rendClock) : -1.0;
+	if (rendClock != -1 && rendNowMs >= 0.0 && rendCpuStartMs >= 0.0 && rendNowMs >= rendCpuStartMs) {
 		const double rendDeltaMs = rendNowMs - rendCpuStartMs;
 		rendCpuUsage = (float)(rendDeltaMs / intervalMs * 100.0);
 		rendCpuTime = (float)(rendDeltaMs / std::max(presents > 0 ? presents : hostFrames, 1u));
