@@ -46,6 +46,9 @@ CwCheatScreen::CwCheatScreen(const Path &gamePath)
 }
 
 CwCheatScreen::~CwCheatScreen() {
+	if (download_) {
+		download_->Cancel();
+	}
 	delete engine_;
 }
 
@@ -116,6 +119,7 @@ void CwCheatScreen::CreateSettingsViews(UI::ViewGroup *leftColumn) {
 	std::string title = StringFromFormat(cw->T_cstr("Import from %s"), "PSP/Cheats/cheat.db");
 
 	leftColumn->Add(new Choice(title))->OnClick.Handle(this, &CwCheatScreen::OnImportCheat);
+	leftColumn->Add(new Choice(cw->T("Download cheats")))->OnClick.Handle(this, &CwCheatScreen::OnDownloadCheats);
 	leftColumn->Add(new Choice(mm->T("Browse"), ImageID("I_FOLDER_OPEN")))->OnClick.Handle(this, &CwCheatScreen::OnImportBrowse);
 
 	leftColumn->Add(new ItemHeader(di->T("Options")));
@@ -222,6 +226,25 @@ void CwCheatScreen::update() {
 		fileCheckCounter_ = 0;
 	}
 
+	if (download_ && download_->Done()) {
+		const Path tmpPath = download_->OutFile();
+		const Path finalPath = GetGlobalCheatFilePath();
+		auto cw = GetI18NCategory(I18NCat::CWCHEATS);
+		if (!download_->IsCancelled() && !download_->Failed() && download_->ResultCode() == 200 && File::Exists(tmpPath) && File::Rename(tmpPath, finalPath)) {
+			errorLevel_ = NoticeLevel::SUCCESS;
+			errorMessage_ = cw->T("Downloaded cheat database");
+			errorDetails_ = GetFriendlyPath(finalPath);
+		} else {
+			File::Delete(tmpPath, true);
+			auto di = GetI18NCategory(I18NCat::DIALOG);
+			errorLevel_ = NoticeLevel::ERROR;
+			errorMessage_ = di->T("LoadingFailed");
+			errorDetails_ = StringFromFormat("HTTP %d", download_->ResultCode());
+		}
+		download_.reset();
+		RecreateViews();
+	}
+
 	UIBaseDialogScreen::update();
 }
 
@@ -322,6 +345,19 @@ void CwCheatScreen::OnImportBrowse(UI::EventParams &params) {
 void CwCheatScreen::OnImportCheat(UI::EventParams &params) {
 	const Path importPath = GetGlobalCheatFilePath();
 	ImportAndReport(importPath);
+}
+
+void CwCheatScreen::OnDownloadCheats(UI::EventParams &params) {
+	if (download_ && !download_->Done()) {
+		return;  // Already downloading.
+	}
+	const Path finalPath = GetGlobalCheatFilePath();
+	File::CreateFullPath(finalPath.NavigateUp());
+	// Download to a temp file first, so a failed download can't clobber an existing cheat.db.
+	const Path tmpPath = finalPath.WithExtraExtension(".tmp");
+	download_ = g_DownloadManager.StartDownload(
+		"https://raw.githubusercontent.com/Saramagrean/CWCheat-Database-Plus-/master/cheat.db",
+		tmpPath, http::RequestFlags::ProgressBar | http::RequestFlags::ProgressBarDelayed, nullptr, "cheatdb");
 }
 
 bool CwCheatScreen::ImportCheats(const Path &cheatFile, int *cheatsFound) {

@@ -67,7 +67,7 @@ Path GameManager::GetTempFilename() const {
 	GetTempFileName(tempPath, L"PSP", 1, buffer);
 	return Path(buffer);
 #else
-	return g_Config.memStickDirectory / "ppsspp.dl";
+	return g_Config.memStickDirectory / "davpsp.dl";
 #endif
 }
 

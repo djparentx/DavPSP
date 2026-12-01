@@ -19,10 +19,12 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 
 #include "Common/UI/View.h"
 #include "Common/UI/UIScreen.h"
 #include "Common/UI/Context.h"
+#include "Common/Net/HTTPRequest.h"
 #include "UI/BaseScreens.h"
 #include "UI/SimpleDialogScreen.h"
 #include "UI/MiscViews.h"
@@ -41,6 +43,7 @@ public:
 	void OnAddCheat(UI::EventParams &params);
 	void OnImportCheat(UI::EventParams &params);
 	void OnImportBrowse(UI::EventParams &params);
+	void OnDownloadCheats(UI::EventParams &params);
 	void OnEditCheatFile(UI::EventParams &params);
 	void OnDisableAll(UI::EventParams &params);
 
@@ -73,6 +76,8 @@ private:
 	std::string gameID_;
 	int fileCheckCounter_ = 0;
 	uint64_t fileCheckHash_ = 0;
+
+	std::shared_ptr<http::Request> download_;
 
 	std::string errorMessage_;
 	NoticeLevel errorLevel_ = NoticeLevel::ERROR;

@@ -45,7 +45,7 @@
 #endif
 #endif
 
-const std::string INDEX_FILENAME = ".ppsspp-index.lst";
+const std::string INDEX_FILENAME = ".davpsp-index.lst";
 
 VirtualDiscFileSystem::VirtualDiscFileSystem(IHandleAllocator *_hAlloc, const Path &_basePath)
 	: basePath(_basePath), currentBlockIndex(0) {
