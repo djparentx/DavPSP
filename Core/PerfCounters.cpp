@@ -47,6 +47,7 @@
 #include "Core/HLE/HLE.h"
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
+#include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/PerfCounters.h"
 #include "Core/System.h"
@@ -165,6 +166,7 @@ static constexpr int INTERP_SLOTS = 512;
 struct InterpSlot {
 	const char *name;
 	unsigned int count;
+	unsigned int prefixed;  // executions with a non-default VFPU S/T/D prefix pending
 };
 static InterpSlot interpSlots[INTERP_SLOTS];
 static unsigned long long interpTotal;
@@ -191,7 +193,7 @@ static FILE *DetailLog() {
 		detailLogTried = true;
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
-			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second.\n");
+			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -327,11 +329,13 @@ static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 		if (slot.name && slot.count)
 			interp.push_back(slot);
 		slot.count = 0;
+		slot.prefixed = 0;
 	}
 	std::sort(interp.begin(), interp.end(), [](const InterpSlot &a, const InterpSlot &b) { return a.count > b.count; });
 	for (int i = 0; i < (int)interp.size() && i < DETAIL_TOP_N; i++) {
-		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "interp", i + 1,
-			interp[i].count / intervalSec, "-", interpTotal ? interp[i].count * 100.0 / interpTotal : 0.0, interp[i].name);
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %-8s pfx=%.0f\n", t, "interp", i + 1,
+			interp[i].count / intervalSec, "-", interpTotal ? interp[i].count * 100.0 / interpTotal : 0.0, interp[i].name,
+			interp[i].prefixed / intervalSec);
 	}
 	interpTotal = 0;
 }
@@ -687,6 +691,9 @@ void CountedInterpret(Memory::Opcode op) {
 		if (s.name == name || !s.name) {
 			s.name = name;
 			s.count++;
+			const u32 *ctrl = currentMIPS->vfpuCtrl;
+			if (ctrl[VFPU_CTRL_SPREFIX] != 0xE4 || ctrl[VFPU_CTRL_TPREFIX] != 0xE4 || ctrl[VFPU_CTRL_DPREFIX] != 0)
+				s.prefixed++;
 			break;
 		}
 		slot = (slot + 1) % INTERP_SLOTS;
