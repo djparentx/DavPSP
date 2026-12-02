@@ -48,6 +48,7 @@ using namespace std::placeholders;
 
 #ifndef MOBILE_DEVICE
 #include "Core/AVIDump.h"
+#include "Core/PerfCounters.h"
 #endif
 #include "Core/Config.h"
 #include "Core/ConfigValues.h"
@@ -830,6 +831,10 @@ void EmuScreen::ProcessVKey(VirtKey virtKey) {
 
 	case VIRTKEY_SCREENSHOT:
 		TakeUserScreenshot();
+		break;
+
+	case VIRTKEY_DAVPSP_MARK:
+		perf::Mark();  // TEMPORARY diagnostics
 		break;
 
 	case VIRTKEY_TOGGLE_DEBUGGER:

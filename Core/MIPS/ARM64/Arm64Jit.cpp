@@ -27,6 +27,7 @@
 #include "Common/StringUtils.h"
 
 #include "Core/Reporting.h"
+#include "Core/PerfCounters.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -581,7 +582,8 @@ void Arm64Jit::Comp_Generic(MIPSOpcode op) {
 		MOVI2R(SCRATCH1, GetCompilerPC());
 		MovToPC(SCRATCH1);
 		MOVI2R(W0, op.encoding);
-		QuickCallFunction(SCRATCH2_64, (void *)func);
+		// TEMPORARY diagnostics: count interpreter fallbacks per instruction (same signature as func).
+		QuickCallFunction(SCRATCH2_64, (void *)&perf::CountedInterpret);
 		ApplyRoundingMode();
 		LoadStaticRegisters();
 	}

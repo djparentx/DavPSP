@@ -706,6 +706,7 @@ bool DrawEngineCommon::SubmitPrim(const void *verts, const void *inds, GEPrimiti
 	}
 
 	*bytesRead = vertexCount * dec_->VertexSize();
+	perf::OnPrimSubmitted(vertTypeID, applySkinInDecode_);  // TEMPORARY diagnostics
 
 	// Check that we have enough vertices to form the requested primitive.
 	if (vertexCount < 3) {

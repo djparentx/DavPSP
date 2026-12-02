@@ -12,6 +12,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/CoreParameter.h"
 #include "Core/CwCheat.h"
+#include "Core/PerfCounters.h"
 #include "Core/Config.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/MIPS/MIPS.h"
@@ -407,13 +408,17 @@ void CWCheatEngine::ParseCheats() {
 
 	cheats_ = parser.GetCheats();
 
+	int force30State = parser.Force30Found() ? 2 : 1;  // TEMPORARY diagnostics
 	if (force30 && !gameID_.empty() && !parser.Force30Found()) {
 		// Not in the game's own ini: take it straight from cheat.db, nothing is written.
 		CheatFileParser db(GetSysDirectory(DIRECTORY_CHEATS) / "cheat.db", gameID_);
 		db.SetForce30(true, true);
 		db.Parse();
 		cheats_.insert(cheats_.end(), db.GetCheats().begin(), db.GetCheats().end());
+		if (db.Force30Found())
+			force30State = 3;
 	}
+	perf::SetForce30CheatState(force30State);
 }
 
 std::vector<CheatFileInfo> CWCheatEngine::FileInfo() const {

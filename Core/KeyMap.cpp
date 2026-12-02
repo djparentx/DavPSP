@@ -487,6 +487,7 @@ const KeyMap_IntStrPair psp_button_names[] = {
 	{VIRTKEY_FASTFORWARD, "Fast-forward"},
 	{VIRTKEY_PAUSE, "Pause"},
 	{VIRTKEY_PAUSE_NO_MENU, "Pause (no menu)"},
+	{VIRTKEY_DAVPSP_MARK, "Scene marker"},
 
 	{VIRTKEY_SPEED_TOGGLE, "SpeedToggle"},
 	{VIRTKEY_SPEED_CUSTOM1, "Alt speed 1"},
@@ -800,6 +801,7 @@ static const char *const davpspDefaultControls =
 	"Pause = 10-196:10-191\n"
 	"Save State = 10-196:10-4010\n"
 	"Load State = 10-196:10-4008\n"
+	"Scene marker = 10-196:10-193\n"
 	"Select = 10-196\n";
 
 // Same parsing as LoadFromIni(), from the built-in text above. Caller holds g_controllerMapLock.

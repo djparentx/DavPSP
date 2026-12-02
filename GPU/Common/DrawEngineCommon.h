@@ -28,6 +28,7 @@
 #include "GPU/Common/GPUStateUtils.h"
 #include "GPU/Common/IndexGenerator.h"
 #include "GPU/Common/VertexDecoderCommon.h"
+#include "Core/PerfCounters.h"
 
 class VertexDecoder;
 struct DepthDraw;
@@ -149,6 +150,7 @@ public:
 		VertexDecoder *dec;
 		if (decoderMap_.Get(vertTypeID, &dec))
 			return dec;
+		perf::OnVertexDecoderMiss();  // TEMPORARY diagnostics
 		dec = new VertexDecoder();
 		_assert_(dec);
 		dec->SetVertexType(vertTypeID, decOptions_, decJitCache_);

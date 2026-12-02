@@ -28,6 +28,7 @@
 #endif
 
 #include "Core/Core.h"
+#include "Core/PerfCounters.h"
 #include "Core/MemMap.h"
 #include "Core/CoreTiming.h"
 #include "Core/Reporting.h"
@@ -95,6 +96,7 @@ void JitBlockCache::Shutdown() {
 // This clears the JIT cache. It's called from JitCache.cpp when the JIT cache
 // is full and when saving and loading states.
 void JitBlockCache::Clear() {
+	perf::OnJitCacheClear();  // TEMPORARY diagnostics
 	// Note: We intentionally clear the block_map_ first to avoid O(N^2) behavior in RemoveBlockMap
 	block_map_.clear();
 	for (int i = 0; i < num_blocks_; i++) {
@@ -170,6 +172,7 @@ static void ExpandRange(std::pair<u32, u32> &range, u32 newStart, u32 newEnd) {
 }
 
 void JitBlockCache::FinalizeBlock(int block_num, bool block_link) {
+	perf::OnJitBlockCompiled();  // TEMPORARY diagnostics
 	JitBlock &b = blocks_[block_num];
 
 	b.originalFirstOpcode = Memory::Read_Opcode_JIT(b.originalAddress);
@@ -403,6 +406,7 @@ void JitBlockCache::RestoreSavedEmuHackOps(const std::vector<u32> &saved) {
 }
 
 void JitBlockCache::DestroyBlock(int block_num, DestroyType type) {
+	perf::OnJitBlockDestroyed();  // TEMPORARY diagnostics
 	if (block_num < 0 || block_num >= num_blocks_) {
 		ERROR_LOG_REPORT(Log::JIT, "DestroyBlock: Invalid block number %d", block_num);
 		return;

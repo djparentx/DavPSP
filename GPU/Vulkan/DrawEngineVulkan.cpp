@@ -250,6 +250,11 @@ void DrawEngineVulkan::Flush() {
 		uint32_t vbOffset;
 
 		VkBuffer vbuf = VK_NULL_HANDLE;
+		int vertexCount;
+		int maxIndex;
+		bool useElements;
+		{
+		PROFILE_THIS_SCOPE("fl_decode");  // TEMPORARY diagnostics
 		if (applySkinInDecode_ && (lastVType_ & GE_VTYPE_WEIGHT_MASK)) {
 			// If software skinning, we're predecoding into "decoded". So make sure we're done, then push that content.
 			DecodeVerts(dec_, decoded_);
@@ -264,10 +269,8 @@ void DrawEngineVulkan::Flush() {
 			DecodeVerts(dec_, dest);
 		}
 
-		int vertexCount;
-		int maxIndex;
-		bool useElements;
 		DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
+		}
 
 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 		if (gstate.isModeThrough()) {
@@ -276,6 +279,8 @@ void DrawEngineVulkan::Flush() {
 			gstate_c.vertexFullAlpha = gstate_c.vertexFullAlpha && ((hasColor && (gstate.materialupdate & 1)) || gstate.getMaterialAmbientA() == 255) && (!gstate.isLightingEnabled() || gstate.getAmbientA() == 255);
 		}
 
+		{
+		PROFILE_THIS_SCOPE("fl_pipeline");  // TEMPORARY diagnostics
 		if (textureNeedsApply) {
 			textureCache_->ApplyTexture();
 			textureCache_->GetVulkanHandles(imageView, sampler);
@@ -321,8 +326,11 @@ void DrawEngineVulkan::Flush() {
 			dirtyRequiresRecheck_ = 0;
 			lastPipeline_ = pipeline;
 		}
+		}
 		lastPrim_ = prim;
 
+		{
+		PROFILE_THIS_SCOPE("fl_draw");  // TEMPORARY diagnostics
 		dirtyUniforms_ |= shaderManager_->UpdateUniforms(framebufferManager_->UseBufferedRendering());
 		UpdateUBOs();
 
@@ -373,6 +381,7 @@ void DrawEngineVulkan::Flush() {
 		}
 		if (useDepthRaster_) {
 			DepthRasterSubmitRaw(prim, dec_, dec_->VertexType(), vertexCount);
+		}
 		}
 	} else {
 		PROFILE_THIS_SCOPE("soft");

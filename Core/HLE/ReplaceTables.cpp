@@ -25,6 +25,7 @@
 #include "Common/Log.h"
 #include "Common/Swap.h"
 #include "Core/System.h"
+#include "Core/PerfCounters.h"
 #include "Core/Debugger/Breakpoints.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/Debugger/SymbolMap.h"
@@ -1191,7 +1192,7 @@ static int Hook_zettai_hero_update_minimap_tex() {
 	if (Memory::IsValidRange(texAddr, texSize) && writeAddr >= texAddr && writeAddr < texAddr + texSize) {
 		const uint8_t currentValue = Memory::Read_U8(writeAddr);
 		if (currentValue != currentMIPS->r[MIPS_REG_A3]) {
-			gpu->InvalidateCache(texAddr, texSize, GPU_INVALIDATE_FORCE);
+			{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_REPLACE); gpu->InvalidateCache(texAddr, texSize, GPU_INVALIDATE_FORCE); }
 		}
 	}
 	return 0;
@@ -1528,7 +1529,7 @@ static int Hook_soltrigger_render_ucschar() {
 		u32 targetByteStride = Memory::Read_U32(targetInfoPtr + 16);
 
 		// We don't know the height specifically.
-		gpu->InvalidateCache(targetPtr, targetByteStride * 512, GPU_INVALIDATE_HINT);
+		{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_REPLACE); gpu->InvalidateCache(targetPtr, targetByteStride * 512, GPU_INVALIDATE_HINT); }
 	}
 	return 0;
 }

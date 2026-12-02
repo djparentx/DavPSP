@@ -13,21 +13,45 @@
 // If not, see http://www.gnu.org/licenses/
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
+#include <vector>
 
 #ifndef _WIN32
 #include <time.h>
 #endif
 
+#if defined(__linux__) && !defined(__ANDROID__) && (defined(__aarch64__) || defined(__x86_64__))
+#include <pthread.h>
+#include <signal.h>
+#include <sys/syscall.h>
+#include <ucontext.h>
+#include <unistd.h>
+#define DAVPSP_HOTPC_SUPPORTED 1
+#endif
+
+#include "Common/Data/Text/I18n.h"
 #include "Common/Profiler/Profiler.h"
+#include "Common/System/OSD.h"
 #include "Common/System/PerfTimes.h"
+#include "Common/TimeUtil.h"
+#include "Core/Config.h"
+#include "Core/CoreTiming.h"
+#include "Core/Debugger/SymbolMap.h"
 #include "Core/ELF/ParamSFO.h"
+#include "Core/HLE/HLE.h"
+#include "Core/MIPS/JitCommon/JitBlockCache.h"
+#include "Core/MIPS/JitCommon/JitCommon.h"
+#include "Core/MIPS/MIPSTables.h"
 #include "Core/PerfCounters.h"
 #include "Core/System.h"
 #include "GPU/GPU.h"
+#include "GPU/ge_constants.h"
 
 namespace perf {
 
@@ -41,6 +65,10 @@ static constexpr const char *DIAG_LOG_PATH = "/opt/davpsp/davpsp_diag.log";
 static constexpr const char *CPU_FREQ_PATH = "/sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq";
 static constexpr const char *GPU_FREQ_PATH = "/sys/class/devfreq/ff400000.gpu/cur_freq";
 static constexpr const char *DMC_FREQ_PATH = "/sys/class/devfreq/dmc/cur_freq";
+static constexpr const char *GPU_LOAD_PATH = "/sys/class/devfreq/ff400000.gpu/load";
+static constexpr const char *DETAIL_LOG_PATH = "/opt/davpsp/davpsp_detail.log";
+static constexpr double HITCH_MS = 50.0;
+static constexpr int DETAIL_TOP_N = 5;
 
 // Interval accumulators
 static bool started;
@@ -91,6 +119,11 @@ static const ProfColumn profColumns[] = {
 	{ "rmq",    { "renderman_q", nullptr } },
 	{ "mixer",  { "mixer", nullptr } },
 	{ "io_rw",  { "io_rw", nullptr } },
+	// Parts of the Vulkan flush (hardware transform path), and the software transform path.
+	{ "fdec",   { "fl_decode", nullptr } },
+	{ "fpipe",  { "fl_pipeline", nullptr } },
+	{ "fdraw",  { "fl_draw", nullptr } },
+	{ "soft",   { "soft", nullptr } },
 };
 static constexpr int NUM_PROF_COLUMNS = (int)(sizeof(profColumns) / sizeof(profColumns[0]));
 
@@ -98,6 +131,345 @@ static FILE *diagLog;
 static bool diagLogTried;
 static Clock::time_point diagStart;
 static std::string lastLoggedGame;
+
+// ---------------------------------------------------------------------------
+// TEMPORARY diagnostics: extra counters (everything below runs on the emulation thread
+// unless noted; the hot PC signal handler only writes the sample ring).
+
+// Per interval counters
+static unsigned int jitBlocksCompiled, jitBlocksDestroyed, jitCacheClears;
+static unsigned long long jitBlocksTotal, jitBlocksAtHostFrame;
+static double invCount[INV_SRC_COUNT];
+static double invMs[INV_SRC_COUNT];
+static double invHashCount;
+static InvSource invCurrent = INV_SRC_OTHER;
+static double primSkin, primMorph;
+static unsigned int vtypeChanges, decoderMisses;
+static std::vector<uint32_t> vtypesSeen;
+static uint32_t lastVtype = 0xFFFFFFFF;
+static unsigned int f30Delays, vblankWaits;
+static double f30DelayUs;
+static int force30CheatState = 1;
+static int markCount;
+
+// Per interval HLE and interpreter fallback tallies
+struct HleTally {
+	unsigned int count;
+	double seconds;
+};
+static std::unordered_map<const HLEFunction *, HleTally> hleTally;
+
+static constexpr int INTERP_SLOTS = 512;
+struct InterpSlot {
+	const char *name;
+	unsigned int count;
+};
+static InterpSlot interpSlots[INTERP_SLOTS];
+static unsigned long long interpTotal;
+
+// System readings
+struct CpuTimes {
+	unsigned long long busy, total;
+};
+static constexpr int MAX_CORES = 4;
+static CpuTimes lastCpu[MAX_CORES];
+static bool haveLastCpu;
+static int socZone = -2, gpuZone = -2;
+
+// Hitches
+static Clock::time_point lastHostFrame;
+static bool haveLastHostFrame;
+
+// Detail log
+static FILE *detailLog;
+static bool detailLogTried;
+
+static FILE *DetailLog() {
+	if (!detailLogTried) {
+		detailLogTried = true;
+		detailLog = fopen(DETAIL_LOG_PATH, "w");
+		if (detailLog) {
+			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second.\n");
+			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and its largest profiler categories.\n", HITCH_MS);
+			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
+		}
+	}
+	return detailLog;
+}
+
+static double LogTime() {
+	return std::chrono::duration<double>(Clock::now() - diagStart).count();
+}
+
+// Hot PC sampler (DAVPSP_HOTPC=1): SIGPROF every 1 ms of emulation thread CPU time.
+static constexpr uint32_t HOTPC_RING = 4096;
+static uintptr_t hotPcRing[HOTPC_RING];
+static std::atomic<uint32_t> hotPcWrite{ 0 };
+static uint32_t hotPcRead;
+static bool hotPcEnabled;
+static bool hotPcTried;
+
+#ifdef DAVPSP_HOTPC_SUPPORTED
+static timer_t hotPcTimer;
+
+static void HotPcSignal(int, siginfo_t *, void *ctx) {
+	const ucontext_t *uc = (const ucontext_t *)ctx;
+#if defined(__aarch64__)
+	const uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+#else
+	const uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+#endif
+	const uint32_t w = hotPcWrite.load(std::memory_order_relaxed);
+	hotPcRing[w % HOTPC_RING] = pc;
+	hotPcWrite.store(w + 1, std::memory_order_release);
+}
+#endif
+
+static void StartHotPc() {
+	if (hotPcTried)
+		return;
+	hotPcTried = true;
+	const char *env = getenv("DAVPSP_HOTPC");
+	if (!env || strcmp(env, "1") != 0)
+		return;
+#ifdef DAVPSP_HOTPC_SUPPORTED
+	struct sigaction sa{};
+	sa.sa_sigaction = &HotPcSignal;
+	sa.sa_flags = SA_SIGINFO | SA_RESTART;
+	sigemptyset(&sa.sa_mask);
+	if (sigaction(SIGPROF, &sa, nullptr) != 0)
+		return;
+	clockid_t cid;
+	if (pthread_getcpuclockid(pthread_self(), &cid) != 0)
+		return;
+	struct sigevent sev{};
+	sev.sigev_notify = SIGEV_THREAD_ID;
+	sev.sigev_signo = SIGPROF;
+	sev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
+	if (timer_create(cid, &sev, &hotPcTimer) != 0)
+		return;
+	struct itimerspec its{};
+	its.it_value.tv_nsec = 1000000;
+	its.it_interval.tv_nsec = 1000000;
+	if (timer_settime(hotPcTimer, 0, &its, nullptr) != 0) {
+		timer_delete(hotPcTimer);
+		return;
+	}
+	hotPcRead = hotPcWrite.load(std::memory_order_acquire);
+	hotPcEnabled = true;
+#endif
+}
+
+// Groups the samples of the last interval by guest function and writes the top ones.
+static void WriteHotPc(FILE *f, double t) {
+	if (!hotPcEnabled)
+		return;
+	const uint32_t w = hotPcWrite.load(std::memory_order_acquire);
+	if (w - hotPcRead > HOTPC_RING)
+		hotPcRead = w - HOTPC_RING;
+	std::unordered_map<uintptr_t, unsigned int> byHost;
+	for (uint32_t i = hotPcRead; i != w; i++)
+		byHost[hotPcRing[i % HOTPC_RING]]++;
+	hotPcRead = w;
+
+	unsigned int samples = 0, native = 0, jitOther = 0;
+	std::unordered_map<uint32_t, unsigned int> byGuest;
+	JitBlockCache *blocks = MIPSComp::jit ? MIPSComp::jit->GetBlockCache() : nullptr;
+	for (const auto &it : byHost) {
+		samples += it.second;
+		const u8 *ptr = (const u8 *)it.first;
+		if (!MIPSComp::jit || !blocks || !MIPSComp::jit->CodeInRange(ptr)) {
+			native += it.second;
+			continue;
+		}
+		const u32 addr = blocks->GetAddressFromBlockPtr(ptr);
+		if (addr == 0 || addr == (u32)-1) {
+			jitOther += it.second;
+			continue;
+		}
+		u32 key = addr;
+		if (g_symbolMap) {
+			const u32 start = g_symbolMap->GetFunctionStart(addr);
+			if (start != (u32)-1)
+				key = start;
+		}
+		byGuest[key] += it.second;
+	}
+	if (samples == 0)
+		return;
+	std::vector<std::pair<uint32_t, unsigned int>> sorted(byGuest.begin(), byGuest.end());
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	for (int i = 0; i < (int)sorted.size() && i < DETAIL_TOP_N; i++) {
+		std::string name = g_symbolMap ? g_symbolMap->GetLabelString(sorted[i].first) : std::string();
+		fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %08x %s\n", t, "hotpc", i + 1, sorted[i].second, "-",
+			sorted[i].second * 100.0 / samples, sorted[i].first, name.c_str());
+	}
+	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", jitOther, "-", jitOther * 100.0 / samples, "jit dispatcher/stubs");
+	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", native, "-", native * 100.0 / samples, "native (HLE, GPU, other C++)");
+}
+
+static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
+	// HLE: top by time
+	std::vector<std::pair<const HLEFunction *, HleTally>> hle(hleTally.begin(), hleTally.end());
+	std::sort(hle.begin(), hle.end(), [](const auto &a, const auto &b) { return a.second.seconds > b.second.seconds; });
+	for (int i = 0; i < (int)hle.size() && i < DETAIL_TOP_N; i++) {
+		const char *name = hle[i].first && hle[i].first->name ? hle[i].first->name : "?";
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6s  %s\n", t, "hle", i + 1,
+			hle[i].second.count / intervalSec, hle[i].second.seconds * 1000.0 / intervalSec, "-", name);
+	}
+	hleTally.clear();
+
+	// Interpreter fallbacks: top by count
+	std::vector<InterpSlot> interp;
+	for (InterpSlot &slot : interpSlots) {
+		if (slot.name && slot.count)
+			interp.push_back(slot);
+		slot.count = 0;
+	}
+	std::sort(interp.begin(), interp.end(), [](const InterpSlot &a, const InterpSlot &b) { return a.count > b.count; });
+	for (int i = 0; i < (int)interp.size() && i < DETAIL_TOP_N; i++) {
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "interp", i + 1,
+			interp[i].count / intervalSec, "-", interpTotal ? interp[i].count * 100.0 / interpTotal : 0.0, interp[i].name);
+	}
+	interpTotal = 0;
+}
+
+// A host frame took longer than HITCH_MS: log its largest profiler categories.
+static void WriteHitch(double frameMs) {
+	FILE *f = DetailLog();
+	if (!f || !diagLog)
+		return;
+	std::string top;
+#ifdef USE_PROFILER
+	const int numCats = Profiler_GetNumCategories();
+	const int numThreads = Profiler_GetNumThreads();
+	std::vector<std::pair<float, const char *>> cats;
+	float history[2];
+	for (int c = 0; c < numCats; c++) {
+		const char *name = Profiler_GetCategoryName(c);
+		if (!name)
+			continue;
+		float ms = 0.0f;
+		for (int t = 0; t < numThreads; t++) {
+			// Entry 1 is the host frame that just finished (see ProfColumnMs).
+			Profiler_GetHistory(c, t, history, 2);
+			ms += history[1] * 1000.0f;
+		}
+		if (ms >= 0.5f)
+			cats.push_back({ ms, name });
+	}
+	std::sort(cats.begin(), cats.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+	char buf[64];
+	for (int i = 0; i < (int)cats.size() && i < 6; i++) {
+		snprintf(buf, sizeof(buf), "%s%s=%.1f", i ? " " : "", cats[i].second, cats[i].first);
+		top += buf;
+	}
+#endif
+	char extra[64];
+	snprintf(extra, sizeof(extra), " jitblocks=%llu", jitBlocksTotal - jitBlocksAtHostFrame);
+	top += extra;
+	fprintf(f, "%7.1f %-6s %4s %9s %9.2f %6s  %s\n", LogTime(), "hitch", "-", "-", frameMs, "-", top.c_str());
+	fflush(f);
+}
+
+// Busy % of each core since the last call, from /proc/stat.
+static void ReadCoreBusy(float out[MAX_CORES]) {
+	for (int i = 0; i < MAX_CORES; i++)
+		out[i] = -1.0f;
+	FILE *f = fopen("/proc/stat", "r");
+	if (!f)
+		return;
+	char line[256];
+	CpuTimes now[MAX_CORES]{};
+	bool have[MAX_CORES]{};
+	while (fgets(line, sizeof(line), f)) {
+		int core;
+		unsigned long long v[8]{};
+		if (sscanf(line, "cpu%d %llu %llu %llu %llu %llu %llu %llu %llu", &core, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 9 && core >= 0 && core < MAX_CORES) {
+			unsigned long long total = 0;
+			for (unsigned long long x : v)
+				total += x;
+			now[core].total = total;
+			now[core].busy = total - v[3] - v[4];  // minus idle and iowait
+			have[core] = true;
+		}
+	}
+	fclose(f);
+	for (int i = 0; i < MAX_CORES; i++) {
+		if (have[i] && haveLastCpu && now[i].total > lastCpu[i].total)
+			out[i] = (float)((double)(now[i].busy - lastCpu[i].busy) * 100.0 / (double)(now[i].total - lastCpu[i].total));
+		if (have[i])
+			lastCpu[i] = now[i];
+	}
+	haveLastCpu = true;
+}
+
+static int FindThermalZone(const char *type) {
+	char path[64];
+	char buf[64];
+	for (int i = 0; i < 16; i++) {
+		snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/type", i);
+		FILE *f = fopen(path, "r");
+		if (!f)
+			continue;
+		const bool ok = fgets(buf, sizeof(buf), f) != nullptr;
+		fclose(f);
+		if (ok && strncmp(buf, type, strlen(type)) == 0)
+			return i;
+	}
+	return -1;
+}
+
+// Degrees C, or -1.
+static float ReadZoneTemp(int zone) {
+	if (zone < 0)
+		return -1.0f;
+	char path[64];
+	snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", zone);
+	FILE *f = fopen(path, "r");
+	if (!f)
+		return -1.0f;
+	long v = 0;
+	const bool ok = fscanf(f, "%ld", &v) == 1;
+	fclose(f);
+	return ok ? (float)v / 1000.0f : -1.0f;
+}
+
+// devfreq load, "8@520000000Hz" -> 8. -1 when unavailable.
+static int ReadGpuLoad() {
+	FILE *f = fopen(GPU_LOAD_PATH, "r");
+	if (!f)
+		return -1;
+	int load = -1;
+	if (fscanf(f, "%d", &load) != 1)
+		load = -1;
+	fclose(f);
+	return load;
+}
+
+static const char *BackendName(int backend) {
+	switch (backend) {
+	case 0: return "OpenGL";
+	case 1: return "D3D9";
+	case 2: return "D3D11";
+	case 3: return "Vulkan";
+	default: return "?";
+	}
+}
+
+static void ResetExtraCounters() {
+	jitBlocksCompiled = jitBlocksDestroyed = jitCacheClears = 0;
+	for (int i = 0; i < INV_SRC_COUNT; i++) {
+		invCount[i] = 0.0;
+		invMs[i] = 0.0;
+	}
+	invHashCount = 0.0;
+	primSkin = primMorph = 0.0;
+	vtypeChanges = decoderMisses = 0;
+	vtypesSeen.clear();
+	f30Delays = vblankWaits = 0;
+	f30DelayUs = 0.0;
+}
 
 static double ThreadCpuMs(int clock) {
 #ifndef _WIN32
@@ -148,6 +520,7 @@ static void ResetBaseline(Clock::time_point now) {
 	for (double &acc : gpuStatAcc)
 		acc = 0.0;
 	gpuStatFrames = 0;
+	ResetExtraCounters();
 }
 
 // TEMPORARY diagnostics: average ms per host frame of one profiler column over the last frames.
@@ -201,13 +574,15 @@ static float ProfTotalMs(int frames, float *history) {
 }
 
 // TEMPORARY diagnostics: one line per second to DIAG_LOG_PATH.
-static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, float syncMs) {
+static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, float syncMs, double intervalSec) {
 	if (!diagLogTried) {
 		diagLogTried = true;
 		diagLog = fopen(DIAG_LOG_PATH, "w");
 		if (diagLog) {
 			diagStart = Clock::now();
-			fprintf(diagLog, "# DavPSP diagnostics. Times in ms. GPU stats and profiler columns are per host frame.\n");
+			fprintf(diagLog, "# DavPSP diagnostics. Times in ms. GPU stats, profiler columns, iv*, *ms, skin, morph are per host frame.\n");
+			fprintf(diagLog, "# Per second: f30dly vbw jblk jinv jclr vdmiss. vfmt: vertex formats seen in the second. f30: 0 off, 1 flip cap only, 2 cheat from game ini, 3 cheat from cheat.db.\n");
+			fprintf(diagLog, "# fdec/fpipe/fdraw: parts of the Vulkan flush (decode, texture+pipeline, uniforms+draw); flush is what is left. Details: %s\n", DETAIL_LOG_PATH);
 			fprintf(diagLog, "%7s %6s %6s %8s %8s %6s %7s %6s %7s %8s %8s %7s %5s %6s %6s %7s %6s %6s %6s %5s %5s %5s %4s %5s %6s %6s %6s",
 				"time_s", "fps", "speed%", "frm_avg", "frm_max",
 				"emu%", "emu_ms", "rend%", "rend_ms",
@@ -217,7 +592,14 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 				"cpuMHz", "gpuMHz", "dmcMHz");
 			for (const ProfColumn &col : profColumns)
 				fprintf(diagLog, " %6s", col.header);
-			fprintf(diagLog, " %6s %6s\n", "other", "prof");
+			fprintf(diagLog, " %6s %6s", "other", "prof");
+			fprintf(diagLog, " %6s %3s %6s %6s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %5s %6s %6s %6s\n",
+				"pspMHz", "f30", "f30dly", "f30us", "vbw",
+				"gpu%", "socC", "gpuC", "c0%", "c1%", "c2%", "c3%",
+				"jblk", "jinv", "jclr",
+				"ivdc", "ivrp", "ivbt", "ivcp", "ivpgf", "ivoth", "ivhash",
+				"dcms", "rpms", "btms", "cpms",
+				"vfmt", "skin", "morph", "vdmiss");
 		}
 	}
 	if (!diagLog)
@@ -228,6 +610,13 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d\n",
+			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
+			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
+			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
+			g_Config.iInflightFrames, (int)hotPcEnabled);
+		if (FILE *f = DetailLog())
+			fprintf(f, "# game: %s\n", game.c_str());
 	}
 
 	const double t = std::chrono::duration<double>(Clock::now() - diagStart).count();
@@ -252,12 +641,138 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		fprintf(diagLog, " %6.2f", ms);
 	}
 	const float total = ProfTotalMs(frames, history);
-	fprintf(diagLog, " %6.2f %6.2f\n", std::max(total - listed, 0.0f), total);
+	fprintf(diagLog, " %6.2f %6.2f", std::max(total - listed, 0.0f), total);
+
+	// TEMPORARY diagnostics: extra columns
+	const double secs = std::max(intervalSec, 0.001);
+	if (socZone == -2)
+		socZone = FindThermalZone("soc-thermal");
+	if (gpuZone == -2)
+		gpuZone = FindThermalZone("gpu-thermal");
+	float coreBusy[MAX_CORES];
+	ReadCoreBusy(coreBusy);
+	const int f30 = g_Config.bForce30FPS ? force30CheatState : 0;
+	fprintf(diagLog, " %6d %3d %6.1f %6.0f %5.1f %5d %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.0f %5.0f %5.0f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %5d %6.1f %6.1f %6.1f\n",
+		CoreTiming::GetClockFrequencyHz() / 1000000, f30, f30Delays / secs, f30Delays ? f30DelayUs / f30Delays : 0.0, vblankWaits / secs,
+		ReadGpuLoad(), ReadZoneTemp(socZone), ReadZoneTemp(gpuZone), coreBusy[0], coreBusy[1], coreBusy[2], coreBusy[3],
+		jitBlocksCompiled / secs, jitBlocksDestroyed / secs, jitCacheClears / secs,
+		invCount[INV_SRC_DCACHE] / gf, invCount[INV_SRC_REPLACE] / gf, invCount[INV_SRC_BLOCKXFER] / gf, invCount[INV_SRC_GECOPY] / gf,
+		invCount[INV_SRC_PGF] / gf, invCount[INV_SRC_OTHER] / gf, invHashCount / gf,
+		invMs[INV_SRC_DCACHE] / gf, invMs[INV_SRC_REPLACE] / gf, invMs[INV_SRC_BLOCKXFER] / gf, invMs[INV_SRC_GECOPY] / gf,
+		(int)vtypesSeen.size(), primSkin / gf, primMorph / gf, decoderMisses / secs);
 	fflush(diagLog);
+
+	if (FILE *f = DetailLog()) {
+		const double t = LogTime();
+		WriteHleAndInterp(f, t, secs);
+		WriteHotPc(f, t);
+		fflush(f);
+	}
 }
 
 void OnVblank() {
 	vblanks++;
+}
+
+// TEMPORARY diagnostics hooks
+void OnSyscall(const HLEFunction *func, double seconds) {
+	HleTally &tally = hleTally[func];
+	tally.count++;
+	tally.seconds += seconds;
+}
+
+void CountedInterpret(Memory::Opcode op) {
+	const char *name = MIPSGetName(op);
+	// Open addressing on the (static) name pointer.
+	uint32_t slot = (uint32_t)(((uintptr_t)name >> 3) * 2654435761u) % INTERP_SLOTS;
+	for (int probe = 0; probe < INTERP_SLOTS; probe++) {
+		InterpSlot &s = interpSlots[slot];
+		if (s.name == name || !s.name) {
+			s.name = name;
+			s.count++;
+			break;
+		}
+		slot = (slot + 1) % INTERP_SLOTS;
+	}
+	interpTotal++;
+	MIPSInterpretFunc func = MIPSGetInterpretFunc(op);
+	if (func)
+		func(op);
+}
+
+void OnJitBlockCompiled() {
+	jitBlocksCompiled++;
+	jitBlocksTotal++;
+}
+
+void OnJitBlockDestroyed() {
+	jitBlocksDestroyed++;
+}
+
+void OnJitCacheClear() {
+	jitCacheClears++;
+}
+
+InvSourceScope::InvSourceScope(InvSource src) : prev_(invCurrent), start_(time_now_d()) {
+	invCurrent = src;
+}
+
+InvSourceScope::~InvSourceScope() {
+	invMs[invCurrent] += (time_now_d() - start_) * 1000.0;
+	invCurrent = prev_;
+}
+
+void OnTexInvalidated() {
+	invCount[invCurrent] += 1.0;
+}
+
+void OnTexContentChanged() {
+	invHashCount += 1.0;
+}
+
+void OnPrimSubmitted(uint32_t vertType, bool skinInDecode) {
+	if ((vertType & GE_VTYPE_WEIGHT_MASK) != 0 && skinInDecode)
+		primSkin += 1.0;
+	if ((vertType & GE_VTYPE_MORPHCOUNT_MASK) != 0)
+		primMorph += 1.0;
+	if (vertType != lastVtype) {
+		lastVtype = vertType;
+		vtypeChanges++;
+		if (std::find(vtypesSeen.begin(), vtypesSeen.end(), vertType) == vtypesSeen.end())
+			vtypesSeen.push_back(vertType);
+	}
+}
+
+void OnVertexDecoderMiss() {
+	decoderMisses++;
+}
+
+void OnForce30Delay(int64_t us) {
+	f30Delays++;
+	f30DelayUs += (double)us;
+}
+
+void OnVblankWait(int count) {
+	vblankWaits += (unsigned int)std::max(count, 0);
+}
+
+void SetForce30CheatState(int state) {
+	force30CheatState = state;
+}
+
+void Mark() {
+	markCount++;
+	if (diagLog) {
+		fprintf(diagLog, "# mark %d at %.1f\n", markCount, LogTime());
+		fflush(diagLog);
+	}
+	if (FILE *f = DetailLog()) {
+		fprintf(f, "# mark %d at %.1f\n", markCount, diagLog ? LogTime() : 0.0);
+		fflush(f);
+	}
+	char msg[32];
+	snprintf(msg, sizeof(msg), "Scene mark %d", markCount);
+	g_OSD.Show(OSDType::MESSAGE_INFO, msg, 1.0f);
 }
 
 void OnActualFlip() {
@@ -303,9 +818,21 @@ void OnHostFrame() {
 	if (!started) {
 		ResetBaseline(now);
 		started = true;
+		haveLastHostFrame = false;
+		StartHotPc();
 		return;
 	}
 	hostFrames++;
+
+	// TEMPORARY diagnostics: hitch records
+	if (haveLastHostFrame) {
+		const double frameMs = ElapsedMs(lastHostFrame, now);
+		if (frameMs > HITCH_MS)
+			WriteHitch(frameMs);
+	}
+	lastHostFrame = now;
+	haveLastHostFrame = true;
+	jitBlocksAtHostFrame = jitBlocksTotal;
 
 	const double intervalMs = ElapsedMs(intervalStart, now);
 	if (intervalMs < UPDATE_INTERVAL_MS)
@@ -352,7 +879,7 @@ void OnHostFrame() {
 	const float presAvg = (float)((double)g_presentNs.load(std::memory_order_relaxed) / 1000000.0 / std::max(presents, 1u));
 	const float presMax = (float)((double)g_presentMaxNs.load(std::memory_order_relaxed) / 1000000.0);
 	const float syncMs = (float)((double)g_syncWaitNs.load(std::memory_order_relaxed) / 1000000.0 / std::max(hostFrames, 1u));
-	WriteDiagLog(fps, speed, presAvg, presMax, syncMs);
+	WriteDiagLog(fps, speed, presAvg, presMax, syncMs, intervalSec);
 
 	ResetBaseline(now);
 }

@@ -16,6 +16,7 @@
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 #include "Core/Config.h"
+#include "Core/PerfCounters.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
 #include "Core/Debugger/MemBlockInfo.h"
@@ -1899,7 +1900,7 @@ void GPUCommon::DoBlockTransfer(u32 skipDrawReason) {
 
 		if (framebufferManager_) {
 			// Fixes Gran Turismo's funky text issue, since it overwrites the current texture.
-			textureCache_->Invalidate(dstBasePtr + (dstY * dstStride + dstX) * bpp, height * dstStride * bpp, GPU_INVALIDATE_HINT);
+			{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_BLOCKXFER); textureCache_->Invalidate(dstBasePtr + (dstY * dstStride + dstX) * bpp, height * dstStride * bpp, GPU_INVALIDATE_HINT); }
 			framebufferManager_->NotifyBlockTransferAfter(dstBasePtr, dstStride, dstX, dstY, srcBasePtr, srcStride, srcX, srcY, width, height, bpp, skipDrawReason);
 		}
 	}
@@ -1940,14 +1941,14 @@ bool GPUCommon::PerformMemoryCopy(u32 dest, u32 src, int size, GPUCopyFlag flags
 				}
 			}
 		}
-		InvalidateCache(dest, size, GPU_INVALIDATE_HINT);
+		{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_GECOPY); InvalidateCache(dest, size, GPU_INVALIDATE_HINT); }
 		return true;
 	}
 
 	if (MemBlockInfoDetailed(size)) {
 		NotifyMemInfoCopy(dest, src, size, "GPUMemcpy/");
 	}
-	InvalidateCache(dest, size, GPU_INVALIDATE_HINT);
+	{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_GECOPY); InvalidateCache(dest, size, GPU_INVALIDATE_HINT); }
 	if (!(flags & GPUCopyFlag::DEBUG_NOTIFIED))
 		recorder_.NotifyMemcpy(dest, src, size);
 	return false;
@@ -1975,14 +1976,14 @@ bool GPUCommon::PerformMemorySet(u32 dest, u8 v, int size) {
 	if (framebufferManager_->MayIntersectFramebufferColor(dest)) {
 		Memory::Memset(dest, v, size, "GPUMemset");
 		if (!framebufferManager_->NotifyFramebufferCopy(dest, dest, size, GPUCopyFlag::MEMSET, gstate_c.skipDrawReason)) {
-			InvalidateCache(dest, size, GPU_INVALIDATE_HINT);
+			{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_GECOPY); InvalidateCache(dest, size, GPU_INVALIDATE_HINT); }
 		}
 		return true;
 	}
 
 	NotifyMemInfo(MemBlockFlags::WRITE, dest, size, "GPUMemset");
 	// Or perhaps a texture, let's invalidate.
-	InvalidateCache(dest, size, GPU_INVALIDATE_HINT);
+	{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_GECOPY); InvalidateCache(dest, size, GPU_INVALIDATE_HINT); }
 	recorder_.NotifyMemset(dest, v, size);
 	return false;
 }
@@ -2007,7 +2008,7 @@ void GPUCommon::PerformWriteFormattedFromMemory(u32 addr, int size, int frameWid
 		framebufferManager_->PerformWriteFormattedFromMemory(addr, size, frameWidth, format);
 	}
 	textureCache_->NotifyWriteFormattedFromMemory(addr, size, frameWidth, format);
-	InvalidateCache(addr, size, GPU_INVALIDATE_SAFE);
+	{ perf::InvSourceScope diagInvSrc(perf::INV_SRC_GECOPY); InvalidateCache(addr, size, GPU_INVALIDATE_SAFE); }
 }
 
 bool GPUCommon::PerformWriteStencilFromMemory(u32 dest, int size, WriteStencil flags) {

@@ -31,6 +31,7 @@
 #include "Common/Math/math_util.h"
 #include "Common/GPU/thin3d.h"
 #include "Core/HDRemaster.h"
+#include "Core/PerfCounters.h"
 #include "Core/Config.h"
 #include "Core/Debugger/MemBlockInfo.h"
 #include "Core/System.h"
@@ -894,6 +895,7 @@ void TextureCacheCommon::HandleTextureChange(TexCacheEntry *const entry, const c
 	cacheSizeEstimate_ -= EstimateTexMemoryUsage(entry);
 	entry->numInvalidated++;
 	gpuStats.numTextureInvalidations++;
+	perf::OnTexContentChanged();  // TEMPORARY diagnostics
 	DEBUG_LOG(Log::G3D, "Texture different or overwritten, reloading at %08x: %s", entry->addr, reason);
 	if (doDelete) {
 		ForgetLastTexture();
@@ -2727,6 +2729,7 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 			}
 			if (type != GPU_INVALIDATE_ALL) {
 				gpuStats.numTextureInvalidations++;
+				perf::OnTexInvalidated();  // TEMPORARY diagnostics
 				// Start it over from 0 (unless it's safe.)
 				entry->numFrames = type == GPU_INVALIDATE_SAFE ? 256 : 0;
 				if (type == GPU_INVALIDATE_SAFE) {

@@ -18,7 +18,12 @@
 // Modeled on DavCast's perf_counters. Everything here runs on the emulation thread
 // (the thread that calls NativeFrame) unless noted.
 
+#include <cstdint>
+
+#include "Core/Opcode.h"
+
 struct GPUStatistics;
+struct HLEFunction;
 
 namespace perf {
 
@@ -41,5 +46,52 @@ float GetEmuCpuTime();
 // Negative when the render thread is not known (render work runs on the emulation thread).
 float GetRendCpuUsage();
 float GetRendCpuTime();
+
+// TEMPORARY diagnostics hooks, remove after optimization. All on the emulation thread.
+
+// One HLE syscall and how long it took.
+void OnSyscall(const HLEFunction *func, double seconds);
+// The ARM64 JIT calls this instead of the interpreter function for instructions it can't compile.
+void CountedInterpret(Memory::Opcode op);
+void OnJitBlockCompiled();
+void OnJitBlockDestroyed();
+void OnJitCacheClear();
+
+// Where a texture invalidation came from. Set with InvSourceScope around gpu->InvalidateCache().
+enum InvSource {
+	INV_SRC_OTHER,
+	INV_SRC_DCACHE,     // sceKernelDcache* HLE
+	INV_SRC_REPLACE,    // replaced game functions (ReplaceTables)
+	INV_SRC_BLOCKXFER,  // GE block transfer
+	INV_SRC_GECOPY,     // GPU memcpy/memset/update paths
+	INV_SRC_PGF,        // font rendering
+	INV_SRC_COUNT,
+};
+class InvSourceScope {
+public:
+	explicit InvSourceScope(InvSource src);
+	~InvSourceScope();
+private:
+	InvSource prev_;
+	double start_;
+};
+// A cached texture was marked invalid (counted under the current InvSourceScope).
+void OnTexInvalidated();
+// A cached texture's content changed (hash mismatch) and it is reloaded.
+void OnTexContentChanged();
+
+// Per submitted primitive: vertex type and whether skinning is done in the decoder.
+void OnPrimSubmitted(uint32_t vertType, bool skinInDecode);
+void OnVertexDecoderMiss();
+
+// Force 30 FPS: a flip was delayed by this many microseconds.
+void OnForce30Delay(int64_t us);
+// The game waited for vblank(s).
+void OnVblankWait(int vblanks);
+// 1 = no 30 FPS cheat found, 2 = cheat from the game's cheat ini, 3 = cheat from cheat.db.
+void SetForce30CheatState(int state);
+
+// Scene marker hotkey: writes a marker line into the logs.
+void Mark();
 
 }  // namespace perf

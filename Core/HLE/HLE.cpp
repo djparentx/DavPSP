@@ -40,6 +40,7 @@
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/HLE/sceKernelInterrupt.h"
 #include "Core/HLE/HLE.h"
+#include "Core/PerfCounters.h"
 
 enum {
 	// Do nothing after the syscall.
@@ -957,12 +958,14 @@ void CallSyscall(MIPSOpcode op) {
 	}
 
 	if (info->func) {
+		const double diagStart = time_now_d();  // TEMPORARY diagnostics
 		if (op == idleOp)
 			info->func();
 		else if (info->flags != 0)
 			CallSyscallWithFlags(info);
 		else
 			CallSyscallWithoutFlags(info);
+		perf::OnSyscall(info, time_now_d() - diagStart);
 	} else {
 		// We haven't incremented the stack yet.
 		RETURN(SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED);
