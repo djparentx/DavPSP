@@ -344,7 +344,7 @@ static void WriteHitch(double frameMs) {
 	const int numCats = Profiler_GetNumCategories();
 	const int numThreads = Profiler_GetNumThreads();
 	std::vector<std::pair<float, const char *>> cats;
-	float history[2];
+	float history[128];  // Profiler_GetHistory always fills HISTORY_SIZE (128) entries.
 	for (int c = 0; c < numCats; c++) {
 		const char *name = Profiler_GetCategoryName(c);
 		if (!name)
