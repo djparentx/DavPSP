@@ -437,7 +437,16 @@ namespace MIPSComp {
 	void Arm64Jit::Comp_StoreSync(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(LSU);
 
-		DISABLE;
+		switch (op >> 26) {
+		case 48: // ll: same as lw (Comp_ITypeMem skips the load for $zr, as Int_StoreSync does), then llBit = 1.
+			Comp_ITypeMem(MIPSOpcode((op.encoding & 0x03FFFFFF) | (35U << 26)));
+			MOVI2R(SCRATCH1, 1);
+			STR(INDEX_UNSIGNED, SCRATCH1, CTXREG, offsetof(MIPSState, llBit));
+			break;
+		default:
+			// sc: conditional store, stays in the interpreter.
+			DISABLE;
+		}
 	}
 
 	void Arm64Jit::Comp_Cache(MIPSOpcode op) {
