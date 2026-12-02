@@ -129,7 +129,10 @@ static void internal_profiler_resume(int thread_id, int category, double now) {
 }
 
 int internal_profiler_enter(const char *category_name, int *out_thread_id) {
-	int category = internal_profiler_find_cat(category_name, true);
+	return internal_profiler_enter_cat(internal_profiler_find_cat(category_name, true), out_thread_id);
+}
+
+int internal_profiler_enter_cat(int category, int *out_thread_id) {
 	int thread_id = internal_profiler_find_thread();
 	if (category == -1 || !history) {
 		return category;
@@ -145,7 +148,7 @@ int internal_profiler_enter(const char *category_name, int *out_thread_id) {
 		}
 		internal_profiler_resume(thread_id, category, now);
 	} else {
-		DEBUG_LOG(Log::System, "profiler: recursive enter (%i - %s)", category, category_name);
+		DEBUG_LOG(Log::System, "profiler: recursive enter (%i - %s)", category, categories[category].name);
 	}
 
 	depth++;
@@ -249,6 +252,13 @@ void Profiler_GetSlowestHistory(int category, int *slowestThreads, float *data, 
 		int thread = slowestThreads[i];
 		data[i] = history[MAX_THREADS * x + thread].time_taken[category];
 	}
+}
+
+float Profiler_GetHistoryEntry(int category, int thread, int framesAgo) {
+	int x = profiler.historyPos - framesAgo;
+	while (x < 0)
+		x += HISTORY_SIZE;
+	return history[MAX_THREADS * x + thread].time_taken[category];
 }
 
 void Profiler_GetHistory(int category, int thread, float *data, int count) {

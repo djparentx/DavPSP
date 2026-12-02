@@ -68,6 +68,8 @@ static constexpr const char *DMC_FREQ_PATH = "/sys/class/devfreq/dmc/cur_freq";
 static constexpr const char *GPU_LOAD_PATH = "/sys/class/devfreq/ff400000.gpu/load";
 static constexpr const char *DETAIL_LOG_PATH = "/opt/davpsp/davpsp_detail.log";
 static constexpr double HITCH_MS = 50.0;
+// Host frame time of the last logged interval: a hitch must also be over twice this, so slow games don't log every frame.
+static double lastIntervalHostFrameMs = 0.0;
 static constexpr int DETAIL_TOP_N = 5;
 
 // Interval accumulators
@@ -190,7 +192,7 @@ static FILE *DetailLog() {
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second.\n");
-			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and its largest profiler categories.\n", HITCH_MS);
+			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
 	}
@@ -344,16 +346,14 @@ static void WriteHitch(double frameMs) {
 	const int numCats = Profiler_GetNumCategories();
 	const int numThreads = Profiler_GetNumThreads();
 	std::vector<std::pair<float, const char *>> cats;
-	float history[128];  // Profiler_GetHistory always fills HISTORY_SIZE (128) entries.
 	for (int c = 0; c < numCats; c++) {
 		const char *name = Profiler_GetCategoryName(c);
 		if (!name)
 			continue;
 		float ms = 0.0f;
 		for (int t = 0; t < numThreads; t++) {
-			// Entry 1 is the host frame that just finished (see ProfColumnMs).
-			Profiler_GetHistory(c, t, history, 2);
-			ms += history[1] * 1000.0f;
+			// The newest entry is the host frame that just finished (see ProfColumnMs).
+			ms += Profiler_GetHistoryEntry(c, t, 0) * 1000.0f;
 		}
 		if (ms >= 0.5f)
 			cats.push_back({ ms, name });
@@ -524,7 +524,7 @@ static void ResetBaseline(Clock::time_point now) {
 }
 
 // TEMPORARY diagnostics: average ms per host frame of one profiler column over the last frames.
-static float ProfColumnMs(const ProfColumn &col, int frames, float *history) {
+static float ProfColumnMs(const ProfColumn &col, int frames) {
 #ifdef USE_PROFILER
 	const int numCats = Profiler_GetNumCategories();
 	const int numThreads = Profiler_GetNumThreads();
@@ -541,11 +541,10 @@ static float ProfColumnMs(const ProfColumn &col, int frames, float *history) {
 		if (!match)
 			continue;
 		for (int t = 0; t < numThreads; t++) {
-			// Called at the start of NativeFrame, before PROFILE_END_FRAME: with count = frames + 1,
-			// entry frames is the host frame that just finished and entry 0 is one frame too old.
-			Profiler_GetHistory(c, t, history, frames + 1);
-			for (int i = 1; i <= frames; i++)
-				sum += history[i];
+			// Called at the start of NativeFrame, before PROFILE_END_FRAME: the newest entry (framesAgo 0)
+			// is the host frame that just finished.
+			for (int i = 0; i < frames; i++)
+				sum += Profiler_GetHistoryEntry(c, t, i);
 		}
 	}
 	return (float)(sum * 1000.0 / std::max(frames, 1));
@@ -555,16 +554,15 @@ static float ProfColumnMs(const ProfColumn &col, int frames, float *history) {
 }
 
 // TEMPORARY diagnostics: all profiled time, ms per host frame.
-static float ProfTotalMs(int frames, float *history) {
+static float ProfTotalMs(int frames) {
 #ifdef USE_PROFILER
 	const int numCats = Profiler_GetNumCategories();
 	const int numThreads = Profiler_GetNumThreads();
 	double sum = 0.0;
 	for (int c = 0; c < numCats; c++) {
 		for (int t = 0; t < numThreads; t++) {
-			Profiler_GetHistory(c, t, history, frames + 1);
-			for (int i = 1; i <= frames; i++)
-				sum += history[i];
+			for (int i = 0; i < frames; i++)
+				sum += Profiler_GetHistoryEntry(c, t, i);
 		}
 	}
 	return (float)(sum * 1000.0 / std::max(frames, 1));
@@ -633,14 +631,13 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 
 	// The profiler keeps 128 frames of history; only the frames of this interval are summed.
 	const int frames = std::min((int)hostFrames, 126);
-	float history[128];
 	float listed = 0.0f;
 	for (const ProfColumn &col : profColumns) {
-		const float ms = ProfColumnMs(col, frames, history);
+		const float ms = ProfColumnMs(col, frames);
 		listed += ms;
 		fprintf(diagLog, " %6.2f", ms);
 	}
-	const float total = ProfTotalMs(frames, history);
+	const float total = ProfTotalMs(frames);
 	fprintf(diagLog, " %6.2f %6.2f", std::max(total - listed, 0.0f), total);
 
 	// TEMPORARY diagnostics: extra columns
@@ -827,7 +824,7 @@ void OnHostFrame() {
 	// TEMPORARY diagnostics: hitch records
 	if (haveLastHostFrame) {
 		const double frameMs = ElapsedMs(lastHostFrame, now);
-		if (frameMs > HITCH_MS)
+		if (frameMs > HITCH_MS && frameMs > 2.0 * lastIntervalHostFrameMs)
 			WriteHitch(frameMs);
 	}
 	lastHostFrame = now;
@@ -837,6 +834,7 @@ void OnHostFrame() {
 	const double intervalMs = ElapsedMs(intervalStart, now);
 	if (intervalMs < UPDATE_INTERVAL_MS)
 		return;
+	lastIntervalHostFrameMs = intervalMs / std::max(hostFrames, 1u);
 
 	const double emuNowMs = EmuCpuMs();
 	const int rendClock = g_renderClock.load(std::memory_order_relaxed);

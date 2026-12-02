@@ -13,6 +13,8 @@ void internal_profiler_init();
 void internal_profiler_end_frame();
 
 int internal_profiler_enter(const char *category_name, int *thread_id);  // Returns the category number.
+int internal_profiler_find_cat(const char *category_name, bool create_missing);
+int internal_profiler_enter_cat(int category, int *thread_id);  // Same as internal_profiler_enter, category already looked up.
 void internal_profiler_leave(int thread_id, int category);
 
 const char *Profiler_GetCategoryName(int i);
@@ -22,11 +24,23 @@ int Profiler_GetNumThreads();
 void Profiler_GetSlowestThreads(int *data, int count);
 void Profiler_GetSlowestHistory(int category, int *slowestThreads, float *data, int count);
 void Profiler_GetHistory(int category, int thread, float *data, int count);
+// One history value: framesAgo 0 is the newest entry (the same one Profiler_GetHistory puts at data[count - 1]).
+float Profiler_GetHistoryEntry(int category, int thread, int framesAgo);
 
 class ProfileThis {
 public:
 	ProfileThis(const char *category) {
 		cat_ = internal_profiler_enter(category, &thread_);
+	}
+	// Call site caches its category number, skipping the linear category search on every enter.
+	// The name pointer is checked so a call site that passes different names still gets the right category.
+	ProfileThis(const char *category, int *cache) {
+		int cat = *cache;
+		if (cat < 0 || Profiler_GetCategoryName(cat) != category) {
+			cat = internal_profiler_find_cat(category, true);
+			*cache = cat;
+		}
+		cat_ = internal_profiler_enter_cat(cat, &thread_);
 	}
 	~ProfileThis() {
 		internal_profiler_leave(thread_, cat_);
@@ -37,7 +51,7 @@ private:
 };
 
 #define PROFILE_INIT() internal_profiler_init();
-#define PROFILE_THIS_SCOPE(cat) ProfileThis _profile_scoped(cat);
+#define PROFILE_THIS_SCOPE(cat) static int _profile_cat_cache = -1; ProfileThis _profile_scoped(cat, &_profile_cat_cache);
 #define PROFILE_END_FRAME() internal_profiler_end_frame();
 
 #else
