@@ -621,6 +621,12 @@ namespace MIPSComp {
 		int vs = _VS;
 		int vt = _VT;
 
+		// vsge / vslt: Int_Vsge/Int_Vslt also run RetainInvalidSwizzleST, so only JIT them without S/T prefixes.
+		const bool isCompare = (op >> 26) == 27 && (((op >> 23) & 7) == 6 || ((op >> 23) & 7) == 7);
+		if (isCompare && (js.HasSPrefix() || js.HasTPrefix())) {
+			DISABLE;
+		}
+
 		VectorSize sz = GetVecSize(op);
 		int n = GetNumVectorElements(sz);
 
@@ -648,6 +654,11 @@ namespace MIPSComp {
 			fpr.SpillLockV(tempregs[i]);
 			fpr.SpillLockV(sregs[i]);
 			fpr.SpillLockV(tregs[i]);
+		}
+
+		if (isCompare) {
+			fp.MOVI2F(S0, 1.0f, SCRATCH1);
+			fp.MOVI2F(S1, 0.0f, SCRATCH1);
 		}
 
 		for (int i = 0; i < n; i++) {
@@ -735,11 +746,13 @@ namespace MIPSComp {
 					SetJumpTarget(skip);
 					break;
 				}
-				case 6:  // vsge
-					DISABLE;  // pending testing
+				case 6:  // vsge: d = s >= t ? 1.0 : 0.0, NaN -> 0.0 (GE is false when unordered)
+					fp.FCMP(fpr.V(sregs[i]), fpr.V(tregs[i]));
+					fp.FCSEL(fpr.V(tempregs[i]), S0, S1, CC_GE);
 					break;
-				case 7:  // vslt
-					DISABLE;  // pending testing
+				case 7:  // vslt: d = s < t ? 1.0 : 0.0, NaN -> 0.0 (MI is false when unordered, LT is not)
+					fp.FCMP(fpr.V(sregs[i]), fpr.V(tregs[i]));
+					fp.FCSEL(fpr.V(tempregs[i]), S0, S1, CC_MI);
 					break;
 				}
 				break;
@@ -997,7 +1010,73 @@ namespace MIPSComp {
 	}
 
 	void Arm64Jit::Comp_Vf2i(MIPSOpcode op) {
-		DISABLE;
+		CONDITIONAL_DISABLE(VFPU_VEC);
+		if (js.HasUnknownPrefix()) {
+			DISABLE;
+		}
+		// Int_Vf2i applies only the D mask, never saturation, to the integer result.
+		if ((js.prefixD & 0xFF) != 0) {
+			DISABLE;
+		}
+
+		RoundingMode rmode;
+		switch ((op >> 21) & 0x1f) {
+		case 16: rmode = ROUND_N; break;  // vf2in: nearest, ties to even (round_ieee_754)
+		case 17: rmode = ROUND_Z; break;  // vf2iz
+		case 18: rmode = ROUND_P; break;  // vf2iu
+		case 19: rmode = ROUND_M; break;  // vf2id
+		default:
+			DISABLE;
+		}
+
+		VectorSize sz = GetVecSize(op);
+		int n = GetNumVectorElements(sz);
+
+		int imm = (op >> 16) & 0x1f;
+		// Same float multiply as Int_Vf2i (s[i] * mult is a float product there too).
+		const float mult = (float)(1UL << imm);
+
+		u8 sregs[4], dregs[4];
+		GetVectorRegsPrefixS(sregs, sz, _VS);
+		GetVectorRegsPrefixD(dregs, sz, _VD);
+
+		MIPSReg tempregs[4];
+		for (int i = 0; i < n; ++i) {
+			if (!IsOverlapSafe(dregs[i], i, n, sregs)) {
+				tempregs[i] = fpr.GetTempV();
+			} else {
+				tempregs[i] = dregs[i];
+			}
+		}
+
+		if (mult != 1.0f)
+			fp.MOVI2F(S0, mult, SCRATCH1);
+
+		for (int i = 0; i < n; i++) {
+			fpr.MapDirtyInV(tempregs[i], sregs[i]);
+			ARM64Reg src = fpr.V(sregs[i]);
+			if (mult != 1.0f) {
+				fp.FMUL(S1, src, S0);
+				src = S1;
+			}
+			// FCVT*S to a W register saturates to 0x7fffffff / 0x80000000 like Int_Vf2i, but gives 0 for NaN.
+			fp.FCVTS(SCRATCH1, src, rmode);
+			fp.FCMP(src);
+			MOVI2R(SCRATCH2, 0x7FFFFFFF);
+			CSEL(SCRATCH1, SCRATCH2, SCRATCH1, CC_VS);  // NaN -> 0x7fffffff
+			fp.FMOV(fpr.V(tempregs[i]), SCRATCH1);
+		}
+
+		for (int i = 0; i < n; ++i) {
+			if (dregs[i] != tempregs[i]) {
+				fpr.MapDirtyInV(dregs[i], tempregs[i]);
+				fp.FMOV(fpr.V(dregs[i]), fpr.V(tempregs[i]));
+			}
+		}
+
+		// Mask only: saturation bits were rejected above.
+		ApplyPrefixD(dregs, sz);
+		fpr.ReleaseSpillLocksAndDiscardTemps();
 	}
 
 	void Arm64Jit::Comp_Mftv(MIPSOpcode op) {
