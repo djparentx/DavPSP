@@ -238,6 +238,7 @@ private:
 	void CompVrotShuffle(u8 *dregs, int imm, VectorSize sz, bool negSin);
 	bool PrefixSwizzlesValid(u32 prefix, VectorSize sz) const;
 	bool CompVscmp(MIPSOpcode op);
+	bool CompVf2h(MIPSOpcode op);
 	void CompVV2OpCall(MIPSOpcode op, float (*func)(float));
 
 	void ApplyPrefixST(u8 *vregs, u32 prefix, VectorSize sz);

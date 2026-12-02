@@ -30,3 +30,4 @@ int KernelVolatileMemUnlock(int type);
 
 // Returns 0 for default.
 int GetLockedCPUSpeedMhz();
+bool Force30ByCpuClock();

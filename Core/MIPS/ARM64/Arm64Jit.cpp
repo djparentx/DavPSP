@@ -38,6 +38,7 @@
 #include "Core/MIPS/MIPSAnalyst.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
 #include "Core/MIPS/MIPSInt.h"
+#include "Core/MIPS/MIPSIntVFPU.h"
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/HLE/ReplaceTables.h"
 #include "Core/MIPS/ARM64/Arm64RegCache.h"
@@ -574,6 +575,9 @@ void Arm64Jit::Comp_ReplacementFunc(MIPSOpcode op)
 void Arm64Jit::Comp_Generic(MIPSOpcode op) {
 	// vscmp has no JIT entry in the shared opcode table (it points straight here), so compile it here when possible.
 	if ((op >> 26) == 27 && ((op >> 23) & 7) == 5 && CompVscmp(op))
+		return;
+	// Same for vf2h.
+	if (MIPSGetInterpretFunc(op) == &MIPSInt::Int_Vf2h && CompVf2h(op))
 		return;
 	FlushAll();
 	MIPSInterpretFunc func = MIPSGetInterpretFunc(op);
