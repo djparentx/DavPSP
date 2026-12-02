@@ -94,4 +94,23 @@ void SetForce30CheatState(int state);
 // Scene marker hotkey: writes a marker line into the logs.
 void Mark();
 
+// GE diagnostics (all on the emulation thread).
+// GE command that is about to run (FastRunLoop): a draw flush that follows is counted under it.
+extern int geCurrentCmd;
+inline void SetGeCmd(int cmd) { geCurrentCmd = cmd; }
+// A draw flush with vertices (DrawEngine Flush): counted under the current GE command.
+void OnDrawFlush();
+// The flushed draw used software transform; prim type and whether lighting was on.
+void OnSoftDraw(int prim, bool lighting);
+// Prim type of a submitted prim (after KEEP_PREVIOUS is resolved).
+void OnPrimType(int prim);
+// A texture hash over sizeBytes of RAM (format, width, height of the texture).
+void OnTexHash(int format, int w, int h, uint32_t sizeBytes);
+// A full texture re-hash found the same data as before.
+void OnTexHashSame();
+// Bounding-box culling test in Execute_Prim; passed = drawn.
+void OnBBoxTest(bool passed);
+// Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps.
+void OnDecodeVerts(int path, int count);
+
 }  // namespace perf

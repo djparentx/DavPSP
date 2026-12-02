@@ -53,6 +53,7 @@
 #include "Core/System.h"
 #include "GPU/GPU.h"
 #include "GPU/ge_constants.h"
+#include "GPU/Debugger/GECommandTable.h"
 
 namespace perf {
 
@@ -194,6 +195,8 @@ static FILE *DetailLog() {
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
+			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
+			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -312,6 +315,114 @@ static void WriteHotPc(FILE *f, double t) {
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", native, "-", native * 100.0 / samples, "native (HLE, GPU, other C++)");
 }
 
+// ---- GE diagnostics ----
+int geCurrentCmd = -1;
+static unsigned int flushByCmd[257];  // [256] = flush outside the GE command loop
+static unsigned int primTypes[8];
+static unsigned int softDraws, softLines, softLight;
+static unsigned int texHashCalls, texHashSame;
+static unsigned long long texHashBytes;
+struct TexHashKeyTally {
+	unsigned int calls;
+	unsigned long long bytes;
+};
+static std::unordered_map<uint32_t, TexHashKeyTally> texHashByKey;
+static unsigned int bboxTests, bboxCulled;
+static unsigned long long decodeVerts[3];
+
+void OnDrawFlush() {
+	flushByCmd[geCurrentCmd >= 0 && geCurrentCmd < 256 ? geCurrentCmd : 256]++;
+}
+
+void OnSoftDraw(int prim, bool lighting) {
+	softDraws++;
+	if (prim == GE_PRIM_LINES || prim == GE_PRIM_LINE_STRIP)
+		softLines++;
+	if (lighting)
+		softLight++;
+}
+
+void OnPrimType(int prim) {
+	if (prim >= 0 && prim < 8)
+		primTypes[prim]++;
+}
+
+void OnTexHash(int format, int w, int h, uint32_t sizeBytes) {
+	texHashCalls++;
+	texHashBytes += sizeBytes;
+	TexHashKeyTally &k = texHashByKey[((uint32_t)format << 24) | ((uint32_t)(w & 0xFFF) << 12) | (uint32_t)(h & 0xFFF)];
+	k.calls++;
+	k.bytes += sizeBytes;
+}
+
+void OnTexHashSame() {
+	texHashSame++;
+}
+
+void OnBBoxTest(bool passed) {
+	bboxTests++;
+	if (!passed)
+		bboxCulled++;
+}
+
+void OnDecodeVerts(int path, int count) {
+	if (path >= 0 && path < 3)
+		decodeVerts[path] += count;
+}
+
+static const char *const primNames[8] = { "points", "lines", "line_strip", "triangles", "tri_strip", "tri_fan", "rectangles", "keep_prev" };
+
+static void WriteGeStats(FILE *f, double t, double s) {
+	// Draw flushes by the GE command that caused them.
+	std::vector<std::pair<int, unsigned int>> reasons;
+	unsigned int flushTotal = 0;
+	for (int i = 0; i < 257; i++) {
+		if (flushByCmd[i])
+			reasons.emplace_back(i, flushByCmd[i]);
+		flushTotal += flushByCmd[i];
+		flushByCmd[i] = 0;
+	}
+	std::sort(reasons.begin(), reasons.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	for (int i = 0; i < (int)reasons.size() && i < 8; i++) {
+		const char *name = reasons[i].first == 256 ? "outside_ge_loop" : GECmdInfoByCmd((GECommand)reasons[i].first).name;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "flush", i + 1, reasons[i].second / s, "-",
+			flushTotal ? reasons[i].second * 100.0 / flushTotal : 0.0, name ? name : "?");
+	}
+
+	unsigned int primTotal = 0;
+	for (unsigned int c : primTypes)
+		primTotal += c;
+	for (int i = 0; i < 8; i++) {
+		if (primTypes[i])
+			fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "prim", i, primTypes[i] / s, "-", primTypes[i] * 100.0 / primTotal, primNames[i]);
+		primTypes[i] = 0;
+	}
+
+	// Texture hashing: top 5 format/size keys by bytes.
+	std::vector<std::pair<uint32_t, TexHashKeyTally>> keys(texHashByKey.begin(), texHashByKey.end());
+	std::sort(keys.begin(), keys.end(), [](const auto &a, const auto &b) { return a.second.bytes > b.second.bytes; });
+	for (int i = 0; i < (int)keys.size() && i < 5; i++) {
+		const uint32_t k = keys[i].first;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  fmt=%u %ux%u KB/s=%.0f\n", t, "texhsh", i + 1, keys[i].second.calls / s, "-",
+			texHashBytes ? keys[i].second.bytes * 100.0 / texHashBytes : 0.0, k >> 24, (k >> 12) & 0xFFF, k & 0xFFF, keys[i].second.bytes / 1024.0 / s);
+	}
+	texHashByKey.clear();
+
+	const unsigned long long decTotal = decodeVerts[0] + decodeVerts[1] + decodeVerts[2];
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  texhash=%.0f/s KB/s=%.0f same=%.0f%% bbox=%.0f/s culled=%.0f%% soft=%.0f/s lines=%.0f light=%.0f decverts=%.0f/s hand=%.0f%% jit=%.0f%% c=%.0f%%\n",
+		t, "gestat", "-", flushTotal / s, "-", "-",
+		texHashCalls / s, texHashBytes / 1024.0 / s, texHashCalls ? texHashSame * 100.0 / texHashCalls : 0.0,
+		bboxTests / s, bboxTests ? bboxCulled * 100.0 / bboxTests : 0.0,
+		softDraws / s, softLines / s, softLight / s,
+		decTotal / s, decTotal ? decodeVerts[0] * 100.0 / decTotal : 0.0, decTotal ? decodeVerts[1] * 100.0 / decTotal : 0.0,
+		decTotal ? decodeVerts[2] * 100.0 / decTotal : 0.0);
+	texHashCalls = texHashSame = 0;
+	texHashBytes = 0;
+	bboxTests = bboxCulled = 0;
+	softDraws = softLines = softLight = 0;
+	decodeVerts[0] = decodeVerts[1] = decodeVerts[2] = 0;
+}
+
 static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 	// HLE: top by time
 	std::vector<std::pair<const HLEFunction *, HleTally>> hle(hleTally.begin(), hleTally.end());
@@ -320,6 +431,12 @@ static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 		const char *name = hle[i].first && hle[i].first->name ? hle[i].first->name : "?";
 		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6s  %s\n", t, "hle", i + 1,
 			hle[i].second.count / intervalSec, hle[i].second.seconds * 1000.0 / intervalSec, "-", name);
+	}
+	// GE sync calls (how often the CPU waits on the GE), whatever their rank.
+	for (const auto &h : hle) {
+		const char *name = h.first && h.first->name ? h.first->name : nullptr;
+		if (name && (!strcmp(name, "sceGeListSync") || !strcmp(name, "sceGeDrawSync")))
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  %s\n", t, "gesync", "-", h.second.count / intervalSec, h.second.seconds * 1000.0 / intervalSec, "-", name);
 	}
 	hleTally.clear();
 
@@ -612,11 +729,12 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
-			g_Config.iInflightFrames, (int)hotPcEnabled);
+			g_Config.iInflightFrames, (int)hotPcEnabled,
+			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -666,6 +784,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (FILE *f = DetailLog()) {
 		const double t = LogTime();
 		WriteHleAndInterp(f, t, secs);
+		WriteGeStats(f, t, secs);
 		WriteHotPc(f, t);
 		fflush(f);
 	}

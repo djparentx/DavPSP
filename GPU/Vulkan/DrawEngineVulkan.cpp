@@ -212,6 +212,7 @@ void DrawEngineVulkan::Flush() {
 	if (!numDrawVerts_) {
 		return;
 	}
+	perf::OnDrawFlush();  // TEMPORARY diagnostics
 
 	VulkanRenderManager *renderManager = (VulkanRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
 
@@ -385,6 +386,7 @@ void DrawEngineVulkan::Flush() {
 		}
 	} else {
 		PROFILE_THIS_SCOPE("soft");
+		perf::OnSoftDraw(prim, gstate.isLightingEnabled());  // TEMPORARY diagnostics
 		const VertexDecoder *swDec = dec_;
 		if (swDec->nweights != 0) {
 			u32 withSkinning = lastVType_ | (1 << 26);

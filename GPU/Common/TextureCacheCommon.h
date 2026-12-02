@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include "Core/PerfCounters.h"
 #include <map>
 #include <vector>
 #include <memory>
@@ -486,6 +487,7 @@ protected:
 		const u32 *checkp = (const u32 *)Memory::GetPointer(addr);
 
 		gpuStats.numTextureDataBytesHashed += sizeInRAM;
+		perf::OnTexHash((int)format, w, h, sizeInRAM);  // TEMPORARY diagnostics
 
 		if (Memory::IsValidAddress(addr + sizeInRAM)) {
 			return StableQuickTexHash(checkp, sizeInRAM);

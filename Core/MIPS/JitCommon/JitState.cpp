@@ -15,6 +15,7 @@
 // Official git repository and contact information can be found at
 // https://github.com/hrydgard/ppsspp and http://www.ppsspp.org/.
 
+#include <cstdlib>
 #include "ppsspp_config.h"
 #include "Common/CPUDetect.h"
 #include "Core/Config.h"
@@ -75,6 +76,11 @@ void JitState::Begin(JitBlock *block) {
 		// Seems to perform slightly better than a checked entry at the start.
 		useBackJump = true;
 #endif
+		// TEMPORARY diagnostics A/B: block entry variants, set only by the test commands.
+		if (const char *e = getenv("DAVPSP_JIT_BACKJUMP"))
+			useBackJump = atoi(e) != 0;
+		if (const char *e = getenv("DAVPSP_JIT_FWDJUMP"))
+			useForwardJump = atoi(e) != 0;
 	}
 
 	bool JitOptions::Disabled(JitDisable bit) {

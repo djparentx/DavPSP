@@ -34,6 +34,7 @@
 #include "GPU/Common/ShaderCommon.h"
 #include "GPU/GPUState.h"
 #include "GPU/ge_constants.h"
+#include "Core/PerfCounters.h"
 #include "GPU/Math3D.h"
 #include "GPU/Common/VertexDecoderCommon.h"
 #include "GPU/Common/VertexDecoderHandwritten.h"
@@ -1458,6 +1459,8 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 		return;
 	}
 
+	// TEMPORARY diagnostics: 0 = hand-written, 1 = vertex JIT, 2 = C steps.
+	perf::OnDecodeVerts(!jitted_ || validateJit ? 2 : (jitted_ == &VtxDec_Tu8_C5551_Ps16 || jitted_ == &VtxDec_Tu16_C8888_Pfloat) ? 0 : 1, count);
 	if (jitted_ && !validateJit) {
 		// We've compiled the steps into optimized machine code, so just jump!
 		jitted_(startPtr, decodedptr, count, uvScaleOffset);

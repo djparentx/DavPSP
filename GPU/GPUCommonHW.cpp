@@ -9,6 +9,7 @@
 #include "Core/Util/PPGeDraw.h"
 
 #include "GPU/GPUCommonHW.h"
+#include "Core/PerfCounters.h"
 #include "GPU/Common/SplineCommon.h"
 #include "GPU/Common/DrawEngineCommon.h"
 #include "GPU/Common/TextureCacheCommon.h"
@@ -851,6 +852,7 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
 		const u32 cmd = op >> 24;
 		const CommandInfo &info = cmdInfo[cmd];
 		const u32 diff = op ^ gstate.cmdmem[cmd];
+		perf::SetGeCmd(cmd);  // TEMPORARY diagnostics
 		if (diff == 0) {
 			if (info.flags & FLAG_EXECUTE) {
 				downcount = dc;
@@ -875,6 +877,7 @@ void GPUCommonHW::FastRunLoop(DisplayList &list) {
 		}
 		list.pc += 4;
 	}
+	perf::SetGeCmd(-1);  // TEMPORARY diagnostics
 	downcount = 0;
 }
 
@@ -1046,7 +1049,9 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 	bool passCulling = PASSES_CULLING;
 	if (!passCulling) {
 		// Do software culling.
-		if (drawEngineCommon_->TestBoundingBoxFast(verts, count, decoder, vertexType)) {
+		const bool bboxPass = drawEngineCommon_->TestBoundingBoxFast(verts, count, decoder, vertexType);
+		perf::OnBBoxTest(bboxPass);  // TEMPORARY diagnostics
+		if (bboxPass) {
 			passCulling = true;
 		} else {
 			gpuStats.numCulledDraws++;
@@ -1136,7 +1141,9 @@ void GPUCommonHW::Execute_Prim(u32 op, u32 diff) {
 			if (!passCulling) {
 				// Do software culling.
 				_dbg_assert_((vertexType & GE_VTYPE_IDX_MASK) == GE_VTYPE_IDX_NONE);
-				if (drawEngineCommon_->TestBoundingBoxFast(verts, count, decoder, vertexType)) {
+				const bool bboxPass = drawEngineCommon_->TestBoundingBoxFast(verts, count, decoder, vertexType);
+				perf::OnBBoxTest(bboxPass);  // TEMPORARY diagnostics
+				if (bboxPass) {
 					passCulling = true;
 				} else {
 					gpuStats.numCulledDraws++;
