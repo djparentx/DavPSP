@@ -12,6 +12,7 @@
 #include "Core/CoreTiming.h"
 #include "Core/CoreParameter.h"
 #include "Core/CwCheat.h"
+#include "Core/HLE/scePower.h"
 #include "Core/PerfCounters.h"
 #include "Core/Config.h"
 #include "Core/MemMapHelpers.h"
@@ -394,7 +395,17 @@ void CWCheatEngine::CreateCheatFile() {
 
 void CWCheatEngine::ParseCheats() {
 	CheatFileParser parser(filename_, gameID_);
-	const bool force30 = g_Config.bForce30FPS;
+	bool force30 = g_Config.bForce30FPS;
+	const bool clockMode = force30 && Force30ByCpuClock();
+	if (clockMode) {
+		// The game's own 30 FPS mode (CPU clock) does it: no 30 FPS cheat, and no cheats at all if cheats are off.
+		if (!g_Config.bEnableCheats) {
+			cheats_.clear();
+			perf::SetForce30CheatState(4);  // TEMPORARY diagnostics
+			return;
+		}
+		force30 = false;
+	}
 	if (force30) {
 		// With cheats off, the 30 FPS cheat is the only one allowed to run.
 		parser.SetForce30(!g_Config.bEnableCheats, false);
@@ -418,6 +429,8 @@ void CWCheatEngine::ParseCheats() {
 		if (db.Force30Found())
 			force30State = 3;
 	}
+	if (clockMode)
+		force30State = 4;
 	perf::SetForce30CheatState(force30State);
 }
 

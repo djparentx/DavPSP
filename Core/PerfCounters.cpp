@@ -583,7 +583,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		if (diagLog) {
 			diagStart = Clock::now();
 			fprintf(diagLog, "# DavPSP diagnostics. Times in ms. GPU stats, profiler columns, iv*, *ms, skin, morph are per host frame.\n");
-			fprintf(diagLog, "# Per second: f30dly vbw jblk jinv jclr vdmiss. vfmt: vertex formats seen in the second. f30: 0 off, 1 flip cap only, 2 cheat from game ini, 3 cheat from cheat.db.\n");
+			fprintf(diagLog, "# Per second: f30dly vbw jblk jinv jclr vdmiss. vfmt: vertex formats seen in the second. f30: 0 off, 1 flip cap only, 2 cheat from game ini, 3 cheat from cheat.db, 4 game's own 30 FPS mode (CPU clock 222 MHz).\n");
 			fprintf(diagLog, "# fdec/fpipe/fdraw: parts of the Vulkan flush (decode, texture+pipeline, uniforms+draw); flush is what is left. Details: %s\n", DETAIL_LOG_PATH);
 			fprintf(diagLog, "%7s %6s %6s %8s %8s %6s %7s %6s %7s %8s %8s %7s %5s %6s %6s %7s %6s %6s %6s %5s %5s %5s %4s %5s %6s %6s %6s",
 				"time_s", "fps", "speed%", "frm_avg", "frm_max",

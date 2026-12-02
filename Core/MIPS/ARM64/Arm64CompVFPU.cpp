@@ -1159,53 +1159,87 @@ namespace MIPSComp {
 		fpr.ReleaseSpillLocksAndDiscardTemps();
 	}
 
+	// Same bit operations as Int_Vh2f/Int_Vf2h (ExpandHalf/ShrinkToHalf), called from JIT code.
+	static u64 JitVh2fWord(u32 s) {
+		float lo = ExpandHalf(s & 0xFFFF), hi = ExpandHalf(s >> 16);
+		u32 l, h;
+		memcpy(&l, &lo, 4);
+		memcpy(&h, &hi, 4);
+		return (u64)l | ((u64)h << 32);
+	}
+
+	static u32 JitVf2hPair(u32 a, u32 b) {
+		float fa, fb;
+		memcpy(&fa, &a, 4);
+		memcpy(&fb, &b, 4);
+		return (u32)ShrinkToHalf(fa) | ((u32)ShrinkToHalf(fb) << 16);
+	}
+
+	// vh2f without prefixes: FCVTL differs from the PSP (see the unit test note in git history), so call the
+	// interpreter's ExpandHalf per input word instead of going through Comp_Generic.
 	void Arm64Jit::Comp_Vh2f(MIPSOpcode op) {
-		// TODO: Fix by porting the general SSE solution to NEON
-		// FCVTL doesn't provide identical results to the PSP hardware, according to the unit test:
-		// O vh2f: 00000000,400c0000,00000000,7ff00000
-		// E vh2f: 00000000,400c0000,00000000,7f800380
-		DISABLE;
-
 		CONDITIONAL_DISABLE(VFPU_VEC);
-		if (js.HasUnknownPrefix()) {
+		if (!js.HasNoPrefix()) {
 			DISABLE;
 		}
 
-		u8 sregs[4], dregs[4];
 		VectorSize sz = GetVecSize(op);
-		VectorSize outSz;
+		// Int_Vh2f: V_Single reads 1 word -> 2 floats, every other size reads 2 words -> 4 floats.
+		const int inWords = sz == V_Single ? 1 : 2;
+		const VectorSize outsize = sz == V_Single ? V_Pair : V_Quad;
+		u8 sregs[4], dregs[4];
+		GetVectorRegs(sregs, sz, _VS);
+		GetVectorRegs(dregs, outsize, _VD);
 
-		switch (sz) {
-		case V_Single:
-			outSz = V_Pair;
-			break;
-		case V_Pair:
-			outSz = V_Quad;
-			break;
-		default:
-			DISABLE;
+		gpr.FlushBeforeCall();
+		fpr.FlushAll();
+		RestoreRoundingMode();
+		// Inputs first (S8/S9 keep their low 64 bits across calls), so overlapping s/d registers act like
+		// the interpreter's ReadVector before WriteVector.
+		for (int i = 0; i < inWords; i++)
+			fp.LDR(32, INDEX_UNSIGNED, (ARM64Reg)(S8 + i), CTXREG, fpr.GetMipsRegOffsetV(sregs[i]));
+		for (int i = 0; i < inWords; i++) {
+			fp.FMOV(W0, (ARM64Reg)(S8 + i));
+			QuickCallFunction(SCRATCH2_64, (const void *)&JitVh2fWord);
+			STR(INDEX_UNSIGNED, W0, CTXREG, fpr.GetMipsRegOffsetV(dregs[i * 2]));
+			LSR(X0, X0, 32);
+			STR(INDEX_UNSIGNED, W0, CTXREG, fpr.GetMipsRegOffsetV(dregs[i * 2 + 1]));
 		}
+		ApplyRoundingMode();
+	}
 
-		int n = GetNumVectorElements(sz);
-		int nOut = n * 2;
-		GetVectorRegsPrefixS(sregs, sz, _VS);
-		GetVectorRegsPrefixD(dregs, outSz, _VD);
+	// vf2h without prefixes (its table entry points at Comp_Generic, which calls this).
+	// Int_Vf2h zero-fills missing lanes: V_Single/V_Pair -> 1 word, V_Triple/V_Quad -> 2 words.
+	bool Arm64Jit::CompVf2h(MIPSOpcode op) {
+		if (jo.Disabled(JitDisable::VFPU_VEC) || !js.HasNoPrefix())
+			return false;
+		VectorSize sz = GetVecSize(op);
+		const int n = GetNumVectorElements(sz);
+		const int outWords = n <= 2 ? 1 : 2;
+		const VectorSize outsize = outWords == 1 ? V_Single : V_Pair;
+		u8 sregs[4], dregs[4];
+		GetVectorRegs(sregs, sz, _VS);
+		GetVectorRegs(dregs, outsize, _VD);
 
-		// Take the single registers and combine them to a D register.
-		for (int i = 0; i < n; i++) {
-			fpr.MapRegV(sregs[i], sz);
-			fp.INS(32, Q0, i, fpr.V(sregs[i]), 0);
+		gpr.FlushBeforeCall();
+		fpr.FlushAll();
+		RestoreRoundingMode();
+		for (int i = 0; i < n; i++)
+			fp.LDR(32, INDEX_UNSIGNED, (ARM64Reg)(S8 + i), CTXREG, fpr.GetMipsRegOffsetV(sregs[i]));
+		for (int k = 0; k < outWords; k++) {
+			fp.FMOV(W0, (ARM64Reg)(S8 + 2 * k));
+			if (2 * k + 1 < n)
+				fp.FMOV(W1, (ARM64Reg)(S8 + 2 * k + 1));
+			else
+				MOV(W1, WZR);
+			QuickCallFunction(SCRATCH2_64, (const void *)&JitVf2hPair);
+			// Results stay in S12/S13 until all words are done (low 64 bits callee-saved).
+			fp.FMOV((ARM64Reg)(S12 + k), W0);
 		}
-		// Convert four 16-bit floats in D0 to four 32-bit floats in Q0 (even if we only have two...)
-		fp.FCVTL(32, Q0, D0);
-		// Split apart again.
-		for (int i = 0; i < nOut; i++) {
-			fpr.MapRegV(dregs[i], MAP_DIRTY | MAP_NOINIT);
-			fp.INS(32, fpr.V(dregs[i]), 0, Q0, i);
-		}
-
-		ApplyPrefixD(dregs, sz);
-		fpr.ReleaseSpillLocksAndDiscardTemps();
+		for (int k = 0; k < outWords; k++)
+			fp.STR(32, INDEX_UNSIGNED, (ARM64Reg)(S12 + k), CTXREG, fpr.GetMipsRegOffsetV(dregs[k]));
+		ApplyRoundingMode();
+		return true;
 	}
 
 	void Arm64Jit::Comp_Vf2i(MIPSOpcode op) {
