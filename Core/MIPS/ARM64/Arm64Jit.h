@@ -236,6 +236,9 @@ private:
 	void CompShiftImm(MIPSOpcode op, Arm64Gen::ShiftType shiftType, int sa);
 	void CompShiftVar(MIPSOpcode op, Arm64Gen::ShiftType shiftType);
 	void CompVrotShuffle(u8 *dregs, int imm, VectorSize sz, bool negSin);
+	bool PrefixSwizzlesValid(u32 prefix, VectorSize sz) const;
+	bool CompVscmp(MIPSOpcode op);
+	void CompVV2OpCall(MIPSOpcode op, float (*func)(float));
 
 	void ApplyPrefixST(u8 *vregs, u32 prefix, VectorSize sz);
 	void ApplyPrefixD(const u8 *vregs, VectorSize sz);
