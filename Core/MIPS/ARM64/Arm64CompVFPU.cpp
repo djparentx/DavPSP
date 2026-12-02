@@ -33,6 +33,7 @@
 #include "Core/MIPS/MIPSTables.h"
 #include "Core/MIPS/MIPSAnalyst.h"
 #include "Core/MIPS/MIPSCodeUtils.h"
+#include "Core/MIPS/MIPSVFPUUtils.h"
 #include "Core/MIPS/ARM64/Arm64Jit.h"
 #include "Core/MIPS/ARM64/Arm64RegCache.h"
 
@@ -368,6 +369,70 @@ namespace MIPSComp {
 			}
 			break;
 
+		case 61: // svl.q / svr.q
+			{
+				// Int_SVQ: offset = (addr >> 2) & 3. SVL writes d[3 - i] to addr - 4i for i = 0..offset,
+				// SVR writes d[i] to addr + 4i for i = 0..3 - offset. Relative to base = addr - 4 * offset:
+				// SVL word j = 0..offset gets d[3 - offset + j], SVR word j = offset..3 gets d[j - offset].
+				const bool isSVL = (op & 2) == 0;
+				u8 vregs[4];
+				GetVectorRegs(vregs, V_Quad, vt);
+				// CC might be set by slow path below, so load regs first.
+				fpr.MapRegsAndSpillLockV(vregs, V_Quad, 0);
+
+				auto emitStores = [&](int offset) {
+					if (isSVL) {
+						for (int j = 0; j <= offset; j++)
+							fp.STR(32, INDEX_UNSIGNED, fpr.V(vregs[3 - offset + j]), SCRATCH1_64, j * 4);
+					} else {
+						for (int j = offset; j < 4; j++)
+							fp.STR(32, INDEX_UNSIGNED, fpr.V(vregs[j - offset]), SCRATCH1_64, j * 4);
+					}
+				};
+
+				if (gpr.IsImm(rs)) {
+					u32 addr = imm + gpr.GetImm(rs);
+					int offset = (addr >> 2) & 3;
+					u32 base = addr - offset * 4;
+#ifdef MASKED_PSP_MEMORY
+					base &= 0x3FFFFFFF;
+#endif
+					MOVI2R(SCRATCH1_64, base + (uintptr_t)Memory::base);
+					emitStores(offset);
+				} else {
+					gpr.MapReg(rs);
+					if (g_Config.bFastMemory) {
+						SetScratch1ToEffectiveAddress(rs, imm);
+					} else {
+						skips = SetScratch1ForSafeAddress(rs, imm, SCRATCH2);
+					}
+					UBFX(SCRATCH2, SCRATCH1, 2, 2);         // offset
+					ANDI2R(SCRATCH1, SCRATCH1, ~0xCU);      // addr - 4 * offset
+					if (jo.enablePointerify) {
+						MOVK(SCRATCH1_64, ((uint64_t)Memory::base) >> 32, SHIFT_32);
+					} else {
+						ADD(SCRATCH1_64, SCRATCH1_64, MEMBASEREG);
+					}
+					std::vector<FixupBranch> done;
+					for (int k = 0; k < 3; k++) {
+						CMP(SCRATCH2, k);
+						FixupBranch next = B(CC_NEQ);
+						emitStores(k);
+						done.push_back(B());
+						SetJumpTarget(next);
+					}
+					emitStores(3);
+					for (auto d : done) {
+						SetJumpTarget(d);
+					}
+				}
+
+				for (auto skip : skips) {
+					SetJumpTarget(skip);
+				}
+			}
+			break;
+
 		default:
 			DISABLE;
 			break;
@@ -611,6 +676,118 @@ namespace MIPSComp {
 		fpr.ReleaseSpillLocksAndDiscardTemps();
 	}
 
+	// True when no active lane's swizzle points past the vector (unless that lane is a constant):
+	// then RetainInvalidSwizzleST leaves the result alone.
+	bool Arm64Jit::PrefixSwizzlesValid(u32 prefix, VectorSize sz) const {
+		int n = GetNumVectorElements(sz);
+		for (int i = 0; i < n; i++) {
+			int swizzle = (prefix >> (i * 2)) & 3;
+			int constant = (prefix >> (12 + i)) & 1;
+			if (swizzle >= n && !constant)
+				return false;
+		}
+		return true;
+	}
+
+	// vscmp: d = sign(s - t) as -1/0/1. When s - t is NaN, Int_Vscmp compares signed magnitudes as integers.
+	// Returns false (nothing emitted) when it can't be compiled, so Comp_Generic falls back to the interpreter.
+	bool Arm64Jit::CompVscmp(MIPSOpcode op) {
+		if (jo.Disabled(JitDisable::VFPU_VEC) || js.HasUnknownPrefix())
+			return false;
+		VectorSize sz = GetVecSize(op);
+		int n = GetNumVectorElements(sz);
+		if (!PrefixSwizzlesValid(js.prefixS, sz) || !PrefixSwizzlesValid(js.prefixT, sz))
+			return false;
+
+		u8 sregs[4], tregs[4], dregs[4];
+		GetVectorRegsPrefixS(sregs, sz, _VS);
+		GetVectorRegsPrefixT(tregs, sz, _VT);
+		GetVectorRegsPrefixD(dregs, sz, _VD);
+
+		MIPSReg tempregs[4];
+		for (int i = 0; i < n; i++) {
+			if (!IsOverlapSafe(dregs[i], i, n, sregs, n, tregs)) {
+				tempregs[i] = fpr.GetTempV();
+			} else {
+				tempregs[i] = dregs[i];
+			}
+		}
+		for (int i = 0; i < n; i++) {
+			fpr.MapDirtyInInV(tempregs[i], sregs[i], tregs[i]);
+			fpr.SpillLockV(tempregs[i]);
+			fpr.SpillLockV(sregs[i]);
+			fpr.SpillLockV(tregs[i]);
+		}
+
+		for (int i = 0; i < n; i++) {
+			fp.FSUB(S0, fpr.V(sregs[i]), fpr.V(tregs[i]));
+			fp.FCMP(S0);
+			FixupBranch unordered = B(CC_VS);
+			CSET(SCRATCH1, CC_GT);                     // 1 if a > 0
+			CSINV(SCRATCH2, WZR, WZR, CC_PL);          // -1 if a < 0 (MI), else 0
+			FixupBranch done = B();
+
+			SetJumpTarget(unordered);
+			fp.FMOV(SCRATCH1, fpr.V(sregs[i]));
+			fp.FMOV(SCRATCH2, fpr.V(tregs[i]));
+			// Signed magnitude: (x < 0) ? -(x & 0x7FFFFFFF) : (x & 0x7FFFFFFF). AND doesn't touch the flags.
+			CMP(SCRATCH1, 0);
+			ANDI2R(SCRATCH1, SCRATCH1, 0x7FFFFFFF);
+			CSNEG(SCRATCH1, SCRATCH1, SCRATCH1, CC_GE);
+			CMP(SCRATCH2, 0);
+			ANDI2R(SCRATCH2, SCRATCH2, 0x7FFFFFFF);
+			CSNEG(SCRATCH2, SCRATCH2, SCRATCH2, CC_GE);
+			// b = sm - tm wraps like the interpreter's int math; then the sign of b.
+			SUB(SCRATCH1, SCRATCH1, SCRATCH2);
+			CMP(SCRATCH1, 0);
+			CSET(SCRATCH1, CC_GT);
+			CSINV(SCRATCH2, WZR, WZR, CC_GE);
+
+			SetJumpTarget(done);
+			ORR(SCRATCH1, SCRATCH1, SCRATCH2);
+			fp.SCVTF(fpr.V(tempregs[i]), SCRATCH1);
+		}
+
+		for (int i = 0; i < n; i++) {
+			if (dregs[i] != tempregs[i]) {
+				fpr.MapDirtyInV(dregs[i], tempregs[i]);
+				fp.FMOV(fpr.V(dregs[i]), fpr.V(tempregs[i]));
+			}
+		}
+		ApplyPrefixD(dregs, sz);
+		fpr.ReleaseSpillLocksAndDiscardTemps();
+		return true;
+	}
+
+	// vsin/vcos/vexp2/vlog2/vasin without prefixes: d[i] = func(s[i]), the same functions Int_VV2Op calls.
+	// Calls them directly instead of going through Comp_Generic (full flush, static regs, interpreter decode).
+	void Arm64Jit::CompVV2OpCall(MIPSOpcode op, float (*func)(float)) {
+		VectorSize sz = GetVecSize(op);
+		int n = GetNumVectorElements(sz);
+		u8 sregs[4], dregs[4];
+		GetVectorRegs(sregs, sz, _VS);
+		GetVectorRegs(dregs, sz, _VD);
+
+		gpr.FlushBeforeCall();
+		fpr.FlushAll();
+		// Same FPCR as the interpreter path (Comp_Generic restores it before calling Int_VV2Op).
+		RestoreRoundingMode();
+
+		// All sources first into S8-S11 (low 64 bits are callee-saved), results stored after all lanes,
+		// so overlapping s/d registers behave like the interpreter's ReadVector/WriteVector.
+		for (int i = 0; i < n; i++)
+			fp.LDR(32, INDEX_UNSIGNED, (ARM64Reg)(S8 + i), CTXREG, fpr.GetMipsRegOffsetV(sregs[i]));
+		for (int i = 0; i < n; i++) {
+			fp.FMOV(S0, (ARM64Reg)(S8 + i));
+			QuickCallFunction(SCRATCH2_64, (const void *)func);
+			fp.FMOV((ARM64Reg)(S8 + i), S0);
+		}
+		for (int i = 0; i < n; i++)
+			fp.STR(32, INDEX_UNSIGNED, (ARM64Reg)(S8 + i), CTXREG, fpr.GetMipsRegOffsetV(dregs[i]));
+
+		ApplyRoundingMode();
+	}
+
 	void Arm64Jit::Comp_VecDo3(MIPSOpcode op) {
 		CONDITIONAL_DISABLE(VFPU_VEC);
 		if (js.HasUnknownPrefix()) {
@@ -621,14 +798,15 @@ namespace MIPSComp {
 		int vs = _VS;
 		int vt = _VT;
 
-		// vsge / vslt: Int_Vsge/Int_Vslt also run RetainInvalidSwizzleST, so only JIT them without S/T prefixes.
-		const bool isCompare = (op >> 26) == 27 && (((op >> 23) & 7) == 6 || ((op >> 23) & 7) == 7);
-		if (isCompare && (js.HasSPrefix() || js.HasTPrefix())) {
-			DISABLE;
-		}
-
 		VectorSize sz = GetVecSize(op);
 		int n = GetNumVectorElements(sz);
+
+		// vsge / vslt: Int_Vsge/Int_Vslt also run RetainInvalidSwizzleST, which zeroes lanes whose S/T swizzle
+		// points past the vector. Only JIT them when no lane does that.
+		const bool isCompare = (op >> 26) == 27 && (((op >> 23) & 7) == 6 || ((op >> 23) & 7) == 7);
+		if (isCompare && (!PrefixSwizzlesValid(js.prefixS, sz) || !PrefixSwizzlesValid(js.prefixT, sz))) {
+			DISABLE;
+		}
 
 		u8 sregs[4], tregs[4], dregs[4];
 		GetVectorRegsPrefixS(sregs, sz, _VS);
@@ -786,6 +964,27 @@ namespace MIPSComp {
 
 		// Catch the disabled operations immediately so we don't map registers unnecessarily later.
 		// Move these down to the big switch below as they are implemented.
+		// vsin/vcos/vexp2/vlog2/vasin: prefixes change the interpreter's behaviour (last-lane swizzle, D mask),
+		// so only without any prefix.
+		{
+			float (*callFunc)(float) = nullptr;
+			switch ((op >> 16) & 0x1f) {
+			case 18: callFunc = &vfpu_sin; break;
+			case 19: callFunc = &vfpu_cos; break;
+			case 20: callFunc = &vfpu_exp2; break;
+			case 21: callFunc = &vfpu_log2; break;
+			case 23: callFunc = &vfpu_asin; break;
+			default: break;
+			}
+			if (callFunc) {
+				if (!js.HasNoPrefix()) {
+					DISABLE;
+				}
+				CompVV2OpCall(op, callFunc);
+				return;
+			}
+		}
+
 		switch ((op >> 16) & 0x1f) {
 		case 18: // d[i] = sinf((float)M_PI_2 * s[i]); break; //vsin
 			DISABLE;

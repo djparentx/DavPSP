@@ -572,6 +572,9 @@ void Arm64Jit::Comp_ReplacementFunc(MIPSOpcode op)
 }
 
 void Arm64Jit::Comp_Generic(MIPSOpcode op) {
+	// vscmp has no JIT entry in the shared opcode table (it points straight here), so compile it here when possible.
+	if ((op >> 26) == 27 && ((op >> 23) & 7) == 5 && CompVscmp(op))
+		return;
 	FlushAll();
 	MIPSInterpretFunc func = MIPSGetInterpretFunc(op);
 	if (func) {
