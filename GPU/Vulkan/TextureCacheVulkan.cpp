@@ -47,6 +47,7 @@
 #include "GPU/Common/TextureDecoder.h"
 #include "GPU/Vulkan/VulkanContext.h"
 #include "GPU/Vulkan/TextureCacheVulkan.h"
+#include "Core/PerfCounters.h"  // TEMPORARY diagnostics
 #include "GPU/Vulkan/FramebufferManagerVulkan.h"
 #include "GPU/Vulkan/ShaderManagerVulkan.h"
 #include "GPU/Vulkan/DrawEngineVulkan.h"
@@ -606,12 +607,14 @@ void TextureCacheVulkan::UpdateCurrentClut(GEPaletteFormat clutFormat, u32 clutB
 	// unrelated old entries for small palettes.
 	// Adding clutBaseBytes may just be mitigating this for some usage patterns.
 	const u32 clutExtendedBytes = std::min(clutTotalBytes_ + clutBaseBytes, clutMaxBytes_);
+	const u32 prevClutHash = clutHash_;  // TEMPORARY diagnostics
 
 	if (replacer_.Enabled())
 		clutHash_ = XXH32((const char *)clutBufRaw_, clutExtendedBytes, 0xC0108888);
 	else
 		clutHash_ = XXH3_64bits((const char *)clutBufRaw_, clutExtendedBytes) & 0xFFFFFFFF;
 	clutBuf_ = clutBufRaw_;
+	perf::OnClutUpdate(clutHash_ == prevClutHash && clutLastFormat_ == gstate.clutformat);  // TEMPORARY diagnostics
 
 	// Special optimization: fonts typically draw clut4 with just alpha values in a single color.
 	clutAlphaLinear_ = false;

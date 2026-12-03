@@ -126,6 +126,8 @@ static const ProfColumn profColumns[] = {
 	// Parts of the Vulkan flush (hardware transform path), and the software transform path.
 	{ "fdec",   { "fl_decode", nullptr } },
 	{ "fpipe",  { "fl_pipeline", nullptr } },
+	{ "ftex",   { "fl_tex", nullptr } },
+	{ "fstate", { "fl_state", nullptr } },
 	{ "fdraw",  { "fl_draw", nullptr } },
 	{ "soft",   { "soft", nullptr } },
 };
@@ -197,6 +199,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
+			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -321,6 +324,8 @@ static unsigned int flushByCmd[257];  // [256] = flush outside the GE command lo
 static unsigned int primTypes[8];
 static unsigned int softDraws, softLines, softLight;
 static unsigned int texHashCalls, texHashSame;
+static unsigned int texHashSkips, texHashVerifies, texHashMisses;
+static unsigned int clutUpdates, clutSame;
 static unsigned long long texHashBytes;
 struct TexHashKeyTally {
 	unsigned int calls;
@@ -357,6 +362,22 @@ void OnTexHash(int format, int w, int h, uint32_t sizeBytes) {
 
 void OnTexHashSame() {
 	texHashSame++;
+}
+
+void OnTexHashSkip() {
+	texHashSkips++;
+}
+
+void OnTexHashVerify(bool changed) {
+	texHashVerifies++;
+	if (changed)
+		texHashMisses++;
+}
+
+void OnClutUpdate(bool same) {
+	clutUpdates++;
+	if (same)
+		clutSame++;
 }
 
 void OnBBoxTest(bool passed) {
@@ -409,14 +430,17 @@ static void WriteGeStats(FILE *f, double t, double s) {
 	texHashByKey.clear();
 
 	const unsigned long long decTotal = decodeVerts[0] + decodeVerts[1] + decodeVerts[2];
-	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  texhash=%.0f/s KB/s=%.0f same=%.0f%% bbox=%.0f/s culled=%.0f%% soft=%.0f/s lines=%.0f light=%.0f decverts=%.0f/s hand=%.0f%% jit=%.0f%% c=%.0f%%\n",
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  texhash=%.0f/s KB/s=%.0f same=%.0f%% bbox=%.0f/s culled=%.0f%% soft=%.0f/s lines=%.0f light=%.0f decverts=%.0f/s hand=%.0f%% jit=%.0f%% c=%.0f%% skip=%.0f/s verify=%u miss=%u clut=%.0f/s clutsame=%.0f%%\n",
 		t, "gestat", "-", flushTotal / s, "-", "-",
 		texHashCalls / s, texHashBytes / 1024.0 / s, texHashCalls ? texHashSame * 100.0 / texHashCalls : 0.0,
 		bboxTests / s, bboxTests ? bboxCulled * 100.0 / bboxTests : 0.0,
 		softDraws / s, softLines / s, softLight / s,
 		decTotal / s, decTotal ? decodeVerts[0] * 100.0 / decTotal : 0.0, decTotal ? decodeVerts[1] * 100.0 / decTotal : 0.0,
-		decTotal ? decodeVerts[2] * 100.0 / decTotal : 0.0);
+		decTotal ? decodeVerts[2] * 100.0 / decTotal : 0.0,
+		texHashSkips / s, texHashVerifies, texHashMisses, clutUpdates / s, clutUpdates ? clutSame * 100.0 / clutUpdates : 0.0);
 	texHashCalls = texHashSame = 0;
+	texHashSkips = texHashVerifies = texHashMisses = 0;
+	clutUpdates = clutSame = 0;
 	texHashBytes = 0;
 	bboxTests = bboxCulled = 0;
 	softDraws = softLines = softLight = 0;
@@ -701,7 +725,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			diagStart = Clock::now();
 			fprintf(diagLog, "# DavPSP diagnostics. Times in ms. GPU stats, profiler columns, iv*, *ms, skin, morph are per host frame.\n");
 			fprintf(diagLog, "# Per second: f30dly vbw jblk jinv jclr vdmiss. vfmt: vertex formats seen in the second. f30: 0 off, 1 flip cap only, 2 cheat from game ini, 3 cheat from cheat.db, 4 game's own 30 FPS mode (CPU clock 222 MHz).\n");
-			fprintf(diagLog, "# fdec/fpipe/fdraw: parts of the Vulkan flush (decode, texture+pipeline, uniforms+draw); flush is what is left. Details: %s\n", DETAIL_LOG_PATH);
+			fprintf(diagLog, "# fdec/fpipe/ftex/fstate/fdraw: parts of the Vulkan flush (decode, rest of texture+pipeline, ApplyTexture, state key+shaders+pipeline lookup, uniforms+draw); ftex and fstate include the software path; flush is what is left. Details: %s\n", DETAIL_LOG_PATH);
 			fprintf(diagLog, "%7s %6s %6s %8s %8s %6s %7s %6s %7s %8s %8s %7s %5s %6s %6s %7s %6s %6s %6s %5s %5s %5s %4s %5s %6s %6s %6s",
 				"time_s", "fps", "speed%", "frm_avg", "frm_max",
 				"emu%", "emu_ms", "rend%", "rend_ms",

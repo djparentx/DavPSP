@@ -108,6 +108,12 @@ void OnPrimType(int prim);
 void OnTexHash(int format, int w, int h, uint32_t sizeBytes);
 // A full texture re-hash found the same data as before.
 void OnTexHashSame();
+// A texture hash was skipped (already hashed this frame, not invalidated since).
+void OnTexHashSkip();
+// One in 64 skipped hashes is checked with a real hash; changed = the skip would have missed new data.
+void OnTexHashVerify(bool changed);
+// The current CLUT was re-hashed (Vulkan UpdateCurrentClut); same = identical content to the previous CLUT.
+void OnClutUpdate(bool same);
 // Bounding-box culling test in Execute_Prim; passed = drawn.
 void OnBBoxTest(bool passed);
 // Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps.

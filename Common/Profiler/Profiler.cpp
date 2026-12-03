@@ -27,6 +27,26 @@
 #define UNIFIED_CONST_STR
 #endif
 
+// DavPSP diagnostics: read the ARM64 generic timer directly instead of clock_gettime (time_now_d),
+// which was a large part of the profiler's own cost on the R36S. Only differences are used.
+#if defined(__aarch64__)
+static double ReadProfilerInvFreq() {
+	uint64_t freq;
+	asm volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+	return freq ? 1.0 / (double)freq : 0.0;
+}
+static const double g_profilerInvFreq = ReadProfilerInvFreq();
+static inline double profiler_now() {
+	uint64_t ticks;
+	asm volatile("mrs %0, cntvct_el0" : "=r"(ticks));
+	return (double)ticks * g_profilerInvFreq;
+}
+#else
+static inline double profiler_now() {
+	return time_now_d();
+}
+#endif
+
 struct Category {
 	const char *name;
 };
@@ -140,7 +160,7 @@ int internal_profiler_enter_cat(int category, int *out_thread_id) {
 
 	int &depth = profiler.depth[thread_id];
 	if (profiler.eventStart[thread_id][category] == 0.0f) {
-		double now = time_now_d();
+		double now = profiler_now();
 		int parent = profiler.parentCategory[thread_id][depth];
 		// Temporarily suspend the parent on entering a child.
 		if (parent != -1) {
@@ -170,7 +190,7 @@ void internal_profiler_leave(int thread_id, int category) {
 		return;
 	}
 
-	double now = time_now_d();
+	double now = profiler_now();
 
 	depth--;
 	_assert_msg_(depth >= 0, "Profiler enter/leave mismatch!");
@@ -191,7 +211,7 @@ void internal_profiler_leave(int thread_id, int category) {
 void internal_profiler_end_frame() {
 	int thread_id = internal_profiler_find_thread();
 	_assert_msg_(profiler.depth[thread_id] == 0, "Can't be inside a profiler scope at end of frame!");
-	profiler.curFrameStart = time_now_d();
+	profiler.curFrameStart = profiler_now();
 	profiler.historyPos++;
 	profiler.historyPos &= (HISTORY_SIZE - 1);
 	memset(&history[MAX_THREADS * profiler.historyPos], 0, sizeof(CategoryFrame) * MAX_THREADS);

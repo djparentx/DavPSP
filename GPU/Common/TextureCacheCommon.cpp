@@ -602,6 +602,17 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 				(entry->status & (TexCacheEntry::STATUS_HASH_DIRTY | TexCacheEntry::STATUS_VIDEO)) == 0 &&
 				entry->lastHashFrame == (int)gpuStats.numFlips && entry->bufw == bufw && !IsVideo(entry->addr)) {
 				rehash = false;
+				// TEMPORARY diagnostics: count skips and check one in 64 with a real hash. A changed hash is
+				// counted as a miss and the texture is rehashed normally.
+				perf::OnTexHashSkip();
+				static unsigned int skipVerifyCounter = 0;
+				if ((++skipVerifyCounter & 63) == 0) {
+					const u32 verifyHash = QuickTexHash(replacer_, entry->addr, entry->bufw, w, h, gstate.isTextureSwizzled(), GETextureFormat(entry->format), entry);
+					const bool changed = verifyHash != entry->fullhash;
+					perf::OnTexHashVerify(changed);
+					if (changed)
+						rehash = true;
+				}
 			}
 
 			if (rehash) {
