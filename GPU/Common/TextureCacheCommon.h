@@ -172,6 +172,9 @@ struct TexCacheEntry {
 
 		STATUS_VIDEO = 0x10000,
 		STATUS_BGRA = 0x20000,
+
+		// DavPSP: memory under this texture was invalidated since its last hash.
+		STATUS_HASH_DIRTY = 0x40000,
 	};
 
 	// TexStatus enum flag combination.
@@ -198,6 +201,7 @@ struct TexCacheEntry {
 	u32 framesUntilNextFullHash;
 	u32 fullhash;
 	u32 cluthash;
+	int lastHashFrame;  // DavPSP: gpuStats.numFlips at the last full hash.
 	u16 maxSeenV;
 	ReplacedTexture *replacedTexture;
 
