@@ -202,6 +202,8 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
+			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
+			fprintf(detailLog, "# getsim: GE thread estimate. syncs/s and waits/s in the count columns; real = host time of the interval, cpu = time not processing display lists, ge = display list processing, wait = time the CPU would wait in sceGeDrawSync/ListSync if the GE ran on its own core, sim = max(cpu + wait, ge), speedup = real / sim, backlog = GE work still queued at the end. Upper estimate: other GE dependencies are not modeled.\n");
 			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
 			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
@@ -217,7 +219,7 @@ static double LogTime() {
 
 // Hot PC sampler (DAVPSP_HOTPC=1): SIGPROF every 1 ms of emulation thread CPU time.
 static constexpr uint32_t HOTPC_RING = 4096;
-static constexpr int HOTNAT_TOP_N = 40;
+static constexpr int HOTNAT_TOP_N = 200;
 static uintptr_t hotPcRing[HOTPC_RING];
 static int16_t hotPcCatRing[HOTPC_RING];  // Profiler category open when the sample was taken.
 static std::atomic<uint32_t> hotPcWrite{ 0 };
@@ -315,7 +317,21 @@ static void WriteHotPc(FILE *f, double t) {
 			byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F)] += it.second;
 			continue;
 		}
-		const u32 addr = blocks->GetAddressFromBlockPtr(ptr);
+		// Guest address lookups are cached across intervals (cleared every 10 s, in case blocks were recompiled).
+		static std::unordered_map<uintptr_t, u32> guestCache;
+		static double guestCacheTime = 0.0;
+		if (t - guestCacheTime >= 10.0) {
+			guestCache.clear();
+			guestCacheTime = t;
+		}
+		u32 addr;
+		auto cached = guestCache.find(it.first.first);
+		if (cached != guestCache.end()) {
+			addr = cached->second;
+		} else {
+			addr = blocks->GetAddressFromBlockPtr(ptr);
+			guestCache[it.first.first] = addr;
+		}
 		if (addr == 0 || addr == (u32)-1) {
 			jitOther += it.second;
 			continue;
@@ -362,6 +378,23 @@ static unsigned int softDraws, softLines, softLight;
 static unsigned int texHashCalls, texHashSame;
 static unsigned int texHashSkips, texHashVerifies, texHashMisses;
 static unsigned int clutUpdates, clutSame;
+static std::unordered_map<uint32_t, unsigned int> clutDistinct;
+static unsigned int clutPalFormats[4];
+static unsigned long long clutBytes;
+static unsigned int clutTexBinds[4];  // CLUT4, CLUT8, CLUT16, CLUT32
+struct VtxFmtTally {
+	unsigned long long verts;
+	unsigned int calls;
+	int path;
+	int size;
+};
+static std::unordered_map<uint32_t, VtxFmtTally> vtxFmts;
+
+// GE thread estimate (seconds, host time).
+static double geSimStart = -1.0, geSimWorkStart, geSimGeAccum, geSimWaitAccum, geSimGeFree;
+static int geSimDepth;
+static double geSimLastWall, geSimIntGe, geSimIntWait;
+static unsigned int geSimIntSyncs, geSimIntWaits;
 static unsigned long long texHashBytes;
 struct TexHashKeyTally {
 	unsigned int calls;
@@ -410,10 +443,62 @@ void OnTexHashVerify(bool changed) {
 		texHashMisses++;
 }
 
-void OnClutUpdate(bool same) {
+void OnClutUpdate(bool same, uint32_t hash, int palFormat, uint32_t bytes) {
 	clutUpdates++;
 	if (same)
 		clutSame++;
+	clutDistinct[hash]++;
+	if (palFormat >= 0 && palFormat < 4)
+		clutPalFormats[palFormat]++;
+	clutBytes += bytes;
+}
+
+void OnClutTexture(int texFormat) {
+	if (texFormat >= 4 && texFormat <= 7)
+		clutTexBinds[texFormat - 4]++;
+}
+
+// "CPU" clock of the model: host time minus GE processing time, plus the waits the model added.
+static inline double GeSimCpuNow(double now) {
+	return now - geSimStart - geSimGeAccum + geSimWaitAccum;
+}
+
+void GeSimWorkBegin() {
+	if (geSimDepth++ != 0)
+		return;
+	const double now = time_now_d();
+	if (geSimStart < 0.0) {
+		geSimStart = now;
+		geSimLastWall = now;
+	}
+	geSimWorkStart = now;
+}
+
+void GeSimWorkEnd() {
+	if (--geSimDepth != 0)
+		return;
+	const double now = time_now_d();
+	const double d = now - geSimWorkStart;
+	// The list is handed to the model GE at the CPU time it was submitted; the GE runs lists in order.
+	const double submit = GeSimCpuNow(geSimWorkStart);
+	geSimGeFree = std::max(geSimGeFree, submit) + d;
+	geSimGeAccum += d;
+	geSimIntGe += d;
+}
+
+void GeSimSync(bool wait) {
+	if (geSimStart < 0.0 || geSimDepth != 0)
+		return;
+	geSimIntSyncs++;
+	if (!wait)
+		return;
+	const double cpu = GeSimCpuNow(time_now_d());
+	if (geSimGeFree > cpu) {
+		const double w = geSimGeFree - cpu;
+		geSimWaitAccum += w;
+		geSimIntWait += w;
+		geSimIntWaits++;
+	}
 }
 
 void OnBBoxTest(bool passed) {
@@ -422,9 +507,14 @@ void OnBBoxTest(bool passed) {
 		bboxCulled++;
 }
 
-void OnDecodeVerts(int path, int count) {
+void OnDecodeVerts(int path, int count, uint32_t vtype, int size) {
 	if (path >= 0 && path < 3)
 		decodeVerts[path] += count;
+	VtxFmtTally &v = vtxFmts[vtype];
+	v.verts += count;
+	v.calls++;
+	v.path = path;
+	v.size = size;
 }
 
 static const char *const primNames[8] = { "points", "lines", "line_strip", "triangles", "tri_strip", "tri_fan", "rectangles", "keep_prev" };
@@ -474,6 +564,48 @@ static void WriteGeStats(FILE *f, double t, double s) {
 		decTotal / s, decTotal ? decodeVerts[0] * 100.0 / decTotal : 0.0, decTotal ? decodeVerts[1] * 100.0 / decTotal : 0.0,
 		decTotal ? decodeVerts[2] * 100.0 / decTotal : 0.0,
 		texHashSkips / s, texHashVerifies, texHashMisses, clutUpdates / s, clutUpdates ? clutSame * 100.0 / clutUpdates : 0.0);
+	// CLUT data for batching draws across palette changes.
+	unsigned int clutBindTotal = clutTexBinds[0] + clutTexBinds[1] + clutTexBinds[2] + clutTexBinds[3];
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  distinct=%u pal565=%u pal5551=%u pal4444=%u pal8888=%u avgbytes=%.0f binds=%.0f/s clut4=%u clut8=%u clut16=%u clut32=%u\n",
+		t, "clutst", "-", clutUpdates / s, "-", "-", (unsigned int)clutDistinct.size(),
+		clutPalFormats[0], clutPalFormats[1], clutPalFormats[2], clutPalFormats[3],
+		clutUpdates ? (double)clutBytes / clutUpdates : 0.0, clutBindTotal / s,
+		clutTexBinds[0], clutTexBinds[1], clutTexBinds[2], clutTexBinds[3]);
+	clutDistinct.clear();
+	for (int i = 0; i < 4; i++) {
+		clutPalFormats[i] = 0;
+		clutTexBinds[i] = 0;
+	}
+	clutBytes = 0;
+
+	// Vertex formats: top 10 by vertices decoded.
+	std::vector<std::pair<uint32_t, VtxFmtTally>> vf(vtxFmts.begin(), vtxFmts.end());
+	std::sort(vf.begin(), vf.end(), [](const auto &a, const auto &b) { return a.second.verts > b.second.verts; });
+	for (int i = 0; i < (int)vf.size() && i < 10; i++) {
+		static const char *const pathNames[3] = { "hand", "jit", "c" };
+		const VtxFmtTally &v = vf[i].second;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.0f %6.1f  vtype=%08x size=%d path=%s verts/call=%.1f\n", t, "vfmt", i + 1,
+			v.verts / s, v.calls / s, decTotal ? v.verts * 100.0 / decTotal : 0.0, vf[i].first, v.size,
+			v.path >= 0 && v.path < 3 ? pathNames[v.path] : "?", v.calls ? (double)v.verts / v.calls : 0.0);
+	}
+	vtxFmts.clear();
+
+	// GE thread estimate for this interval.
+	if (geSimStart >= 0.0) {
+		const double now = time_now_d();
+		const double wall = now - geSimLastWall;
+		const double cpuSide = wall - geSimIntGe;
+		const double sim = std::max(cpuSide + geSimIntWait, geSimIntGe);
+		const double backlog = geSimGeFree - GeSimCpuNow(now);
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9.0f %6s  real=%.0fms cpu=%.0fms ge=%.0fms wait=%.0fms sim=%.0fms speedup=%.2fx backlog=%.1fms\n",
+			t, "getsim", "-", geSimIntSyncs / s, geSimIntWaits / s, "-",
+			wall * 1000.0, cpuSide * 1000.0, geSimIntGe * 1000.0, geSimIntWait * 1000.0, sim * 1000.0,
+			sim > 0.0 ? wall / sim : 0.0, backlog * 1000.0);
+		geSimLastWall = now;
+		geSimIntGe = geSimIntWait = 0.0;
+		geSimIntSyncs = geSimIntWaits = 0;
+	}
+
 	texHashCalls = texHashSame = 0;
 	texHashSkips = texHashVerifies = texHashMisses = 0;
 	clutUpdates = clutSame = 0;

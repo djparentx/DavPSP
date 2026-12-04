@@ -1460,7 +1460,7 @@ void VertexDecoder::DecodeVerts(u8 *decodedptr, const u8 *startPtr, const UVScal
 	}
 
 	// TEMPORARY diagnostics: 0 = hand-written, 1 = vertex JIT, 2 = C steps.
-	perf::OnDecodeVerts(!jitted_ || validateJit ? 2 : (jitted_ == &VtxDec_Tu8_C5551_Ps16 || jitted_ == &VtxDec_Tu16_C8888_Pfloat) ? 0 : 1, count);
+	perf::OnDecodeVerts(!jitted_ || validateJit ? 2 : (jitted_ == &VtxDec_Tu8_C5551_Ps16 || jitted_ == &VtxDec_Tu16_C8888_Pfloat) ? 0 : 1, count, VertexType(), (int)VertexSize());
 	if (jitted_ && !validateJit) {
 		// We've compiled the steps into optimized machine code, so just jump!
 		jitted_(startPtr, decodedptr, count, uvScaleOffset);

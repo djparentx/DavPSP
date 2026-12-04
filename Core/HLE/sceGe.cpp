@@ -40,6 +40,7 @@
 #include "Core/HLE/KernelWaitHelpers.h"
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
+#include "Core/PerfCounters.h"  // TEMPORARY diagnostics
 
 static const int LIST_ID_MAGIC = 0x35000000;
 
@@ -422,11 +423,13 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
 
 // 0 : wait for completion. 1:check and return
 int sceGeListSync(u32 displayListID, u32 mode) {
+	perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
 	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
 	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
 }
 
 static u32 sceGeDrawSync(u32 mode) {
+	perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
 	//wait/check entire drawing state
 	if (PSP_CoreParameter().compat.flags().DrawSyncEatCycles)
 		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games

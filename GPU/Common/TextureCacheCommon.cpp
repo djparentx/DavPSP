@@ -438,6 +438,8 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 	}
 
 	bool hasClut = gstate.isTextureFormatIndexed();
+	if (hasClut)
+		perf::OnClutTexture((int)texFormat);  // TEMPORARY diagnostics
 	bool hasClutGPU = false;
 	u32 cluthash;
 	if (hasClut) {

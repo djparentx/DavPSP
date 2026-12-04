@@ -616,7 +616,7 @@ void TextureCacheVulkan::UpdateCurrentClut(GEPaletteFormat clutFormat, u32 clutB
 	clutBuf_ = clutBufRaw_;
 	// TEMPORARY diagnostics. LoadClut resets clutLastFormat_, so the previous format is kept here.
 	static u32 prevClutFormat = 0xFFFFFFFF;
-	perf::OnClutUpdate(clutHash_ == prevClutHash && prevClutFormat == gstate.clutformat);
+	perf::OnClutUpdate(clutHash_ == prevClutHash && prevClutFormat == gstate.clutformat, clutHash_, (int)clutFormat, clutExtendedBytes);
 	prevClutFormat = gstate.clutformat;
 
 	// Special optimization: fonts typically draw clut4 with just alpha values in a single color.

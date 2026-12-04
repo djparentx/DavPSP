@@ -727,6 +727,7 @@ inline void GPUCommon::UpdateState(GPURunState state) {
 
 // This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
 DLResult GPUCommon::ProcessDLQueue() {
+	perf::GeSimScope geSimScope;  // TEMPORARY diagnostics
 	if (!resumingFromDebugBreak_) {
 		startingTicks = CoreTiming::GetTicks();
 		cyclesExecuted = 0;

@@ -113,10 +113,23 @@ void OnTexHashSkip();
 // One in 64 skipped hashes is checked with a real hash; changed = the skip would have missed new data.
 void OnTexHashVerify(bool changed);
 // The current CLUT was re-hashed (Vulkan UpdateCurrentClut); same = identical content to the previous CLUT.
-void OnClutUpdate(bool same);
+// hash = content hash, palFormat = GEPaletteFormat (0 565, 1 5551, 2 4444, 3 8888), bytes = bytes hashed.
+void OnClutUpdate(bool same, uint32_t hash, int palFormat, uint32_t bytes);
+// SetTexture with an indexed (CLUT) texture format: 4 = CLUT4, 5 = CLUT8, 6 = CLUT16, 7 = CLUT32.
+void OnClutTexture(int texFormat);
 // Bounding-box culling test in Execute_Prim; passed = drawn.
 void OnBBoxTest(bool passed);
-// Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps.
-void OnDecodeVerts(int path, int count);
+// Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps; vtype = GE vertex type, size = PSP vertex bytes.
+void OnDecodeVerts(int path, int count, uint32_t vtype, int size);
+
+// GE thread estimate: display list processing (GPUCommon::ProcessDLQueue) and CPU waits on the GE
+// (sceGeDrawSync / sceGeListSync). A model replays them as if the GE ran on its own core.
+void GeSimWorkBegin();
+void GeSimWorkEnd();
+void GeSimSync(bool wait);
+struct GeSimScope {
+	GeSimScope() { GeSimWorkBegin(); }
+	~GeSimScope() { GeSimWorkEnd(); }
+};
 
 }  // namespace perf
