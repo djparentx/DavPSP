@@ -1,0 +1,53 @@
+// Copyright (c) 2026- DavPSP Project, based on PPSSPP.
+
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 2.0 or later versions.
+
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License 2.0 for more details.
+
+// A copy of the GPL 2.0 should have been included with the program.
+// If not, see http://www.gnu.org/licenses/
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+
+// DavPSP: display list processing (GPUCommon::ProcessDLQueue) on its own thread, behind DAVPSP_GE_THREAD=1 (Vulkan only).
+// The emulation thread posts the work and keeps running the CPU. Every entry point that reads or changes GPU state
+// from the emulation thread calls Barrier() first: it waits until the worker is idle, then runs the calls the worker
+// deferred (CoreTiming events for GE interrupts and syncs, which are not thread-safe).
+// Implemented in GPU/GPUCommon.cpp.
+namespace GeWorker {
+
+// Called from GPU_Init: vulkan = the GPU core is Vulkan. Reads DAVPSP_GE_THREAD once.
+void Configure(bool vulkan);
+// DAVPSP_GE_THREAD=1 and the Vulkan GPU core.
+bool Enabled();
+// Emulation thread, worker idle: runs fn(ctx, ticks) on the worker. Starts the thread on first use.
+void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks);
+// Waits until the worker is idle.
+void WaitIdle();
+// The worker is running posted work.
+bool IsBusy();
+// The calling thread is the worker.
+bool OnWorker();
+// Worker: run fn on the emulation thread at the next barrier or CoreTiming::Advance, in order.
+void Defer(std::function<void()> fn);
+// Emulation thread: runs the deferred calls. Cheap when there are none.
+void DrainDeferred();
+// Emulation thread: WaitIdle + DrainDeferred, counted under who (a string literal). Does nothing on the worker or when off.
+void Barrier(const char *who);
+// Waits idle and ends the thread (GPU_Shutdown). The next Post starts it again.
+void Stop();
+
+// Diagnostics, emulation thread: per barrier site calls, calls that found the worker busy, ms waited; then resets.
+void TakeBarrierStats(const std::function<void(const char *who, unsigned int calls, unsigned int busy, double waitMs)> &cb);
+// Diagnostics: posts and ms the worker ran since the last call; then resets.
+void TakeWorkStats(unsigned int *posts, double *workMs);
+
+}  // namespace GeWorker

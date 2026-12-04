@@ -18,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,7 +32,9 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <cxxabi.h>
 #include <dlfcn.h>
+#include <elf.h>
 #include <map>
 #include <tuple>
 #include <unistd.h>
@@ -55,6 +58,7 @@
 #include "Core/PerfCounters.h"
 #include "Core/System.h"
 #include "GPU/GPU.h"
+#include "GPU/GeWorker.h"
 #include "GPU/ge_constants.h"
 #include "GPU/Debugger/GECommandTable.h"
 
@@ -194,18 +198,112 @@ static bool haveLastHostFrame;
 static FILE *detailLog;
 static bool detailLogTried;
 
+// GPU time per Vulkan step, from the backend's timestamp queries (perf::g_gpuStepCallback).
+struct GpuStepTally {
+	unsigned int count = 0;
+	unsigned long long draws = 0;
+	double ms = 0.0;
+};
+static std::mutex gpuStepLock;
+static std::unordered_map<std::string, GpuStepTally> gpuSteps;
+static double gpuStepTotalMs;
+static unsigned int gpuStepFrames;
+
+// Removes "draws: N, " from a step description so passes group across frames; returns N (0 when absent).
+static int SplitDraws(const char *desc, std::string &key) {
+	const char *p = strstr(desc, "draws: ");
+	if (!p) {
+		key = desc;
+		return 0;
+	}
+	const int draws = atoi(p + 7);
+	const char *rest = strstr(p, ", ");
+	key.assign(desc, p - desc);
+	if (rest)
+		key += rest + 2;
+	return draws;
+}
+
+static void OnGpuStep(const char *description, double milliseconds) {
+	std::string key;
+	const int draws = SplitDraws(description, key);
+	std::lock_guard<std::mutex> guard(gpuStepLock);
+	if (key == "INIT")
+		gpuStepFrames++;
+	GpuStepTally &tally = gpuSteps[key];
+	tally.count++;
+	tally.draws += draws;
+	tally.ms += milliseconds;
+	gpuStepTotalMs += milliseconds;
+}
+
+// GE thread (DAVPSP_GE_THREAD=1): barriers by site, top 15 by ms waited; then posts and GE thread run time.
+static void WriteGeBarriers(FILE *f, double t, double s) {
+	if (!GeWorker::Enabled())
+		return;
+	struct Row {
+		const char *who;
+		unsigned int calls, busy;
+		double waitMs;
+	};
+	std::vector<Row> rows;
+	double totalWait = 0.0;
+	GeWorker::TakeBarrierStats([&](const char *who, unsigned int calls, unsigned int busy, double waitMs) {
+		rows.push_back({ who, calls, busy, waitMs });
+		totalWait += waitMs;
+	});
+	std::sort(rows.begin(), rows.end(), [](const Row &a, const Row &b) { return a.waitMs != b.waitMs ? a.waitMs > b.waitMs : a.calls > b.calls; });
+	for (int i = 0; i < (int)rows.size() && i < 15; i++) {
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  busy/s=%.0f %s\n", t, "gebar", i + 1, rows[i].calls / s, rows[i].waitMs / s,
+			totalWait > 0.0 ? rows[i].waitMs * 100.0 / totalWait : 0.0, rows[i].busy / s, rows[i].who);
+	}
+	unsigned int posts = 0;
+	double workMs = 0.0;
+	GeWorker::TakeWorkStats(&posts, &workMs);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s work/post=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
+		totalWait / s, posts ? workMs / posts : 0.0);
+}
+
+static void WriteGpuSteps(FILE *f, double t, double s) {
+	std::vector<std::pair<std::string, GpuStepTally>> steps;
+	double total;
+	unsigned int frames;
+	{
+		std::lock_guard<std::mutex> guard(gpuStepLock);
+		steps.assign(gpuSteps.begin(), gpuSteps.end());
+		total = gpuStepTotalMs;
+		frames = gpuStepFrames;
+		gpuSteps.clear();
+		gpuStepTotalMs = 0.0;
+		gpuStepFrames = 0;
+	}
+	if (steps.empty())
+		return;
+	std::sort(steps.begin(), steps.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
+	for (int i = 0; i < (int)steps.size() && i < 15; i++) {
+		const GpuStepTally &g = steps[i].second;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  draws/s=%.0f %s\n", t, "gpupass", i + 1, g.count / s, g.ms / s,
+			total > 0.0 ? g.ms * 100.0 / total : 0.0, g.draws / s, steps[i].first.c_str());
+	}
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  frames/s=%.1f ms/frame=%.2f passes=%u\n", t, "gpupass", "-", frames / s, total / s, 100.0,
+		frames / s, frames ? total / frames : 0.0, (unsigned int)steps.size());
+}
+
 static FILE *DetailLog() {
 	if (!detailLogTried) {
 		detailLogTried = true;
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
+			g_gpuStepCallback = &OnGpuStep;
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = lists posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, ms per post.\n");
+			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
 			fprintf(detailLog, "# getsim: GE thread estimate. syncs/s and waits/s in the count columns; real = host time of the interval, cpu = time not processing display lists, ge = display list processing, wait = time the CPU would wait in sceGeDrawSync/ListSync if the GE ran on its own core, sim = max(cpu + wait, ge), speedup = real / sim, backlog = GE work still queued at the end. Upper estimate: other GE dependencies are not modeled.\n");
 			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
-			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
+			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, then for the davpsp binary @function start offset + function name (from the binary's own symbol table), for other modules module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -279,6 +377,91 @@ static void StartHotPc() {
 #endif
 }
 
+#ifdef DAVPSP_HOTPC_SUPPORTED
+// Function symbols of the davpsp binary, read from its own .symtab (diagnostics builds are not stripped).
+struct NatSym {
+	uintptr_t start;
+	uintptr_t size;
+	uint32_t name;
+};
+static std::vector<NatSym> natSyms;
+static std::vector<char> natStr;
+static bool natSymsTried;
+static bool natSymsDyn;
+static uintptr_t natExeBase;
+static std::unordered_map<size_t, std::string> natDemangled;
+
+static void LoadNatSyms() {
+	if (natSymsTried)
+		return;
+	natSymsTried = true;
+	Dl_info self{};
+	if (dladdr((const void *)&LoadNatSyms, &self) == 0)
+		return;
+	natExeBase = (uintptr_t)self.dli_fbase;
+	FILE *f = fopen("/proc/self/exe", "rb");
+	if (!f)
+		return;
+	Elf64_Ehdr eh;
+	if (fread(&eh, sizeof(eh), 1, f) != 1 || memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
+		eh.e_shentsize != sizeof(Elf64_Shdr) || eh.e_shnum == 0) {
+		fclose(f);
+		return;
+	}
+	natSymsDyn = eh.e_type == ET_DYN;
+	std::vector<Elf64_Shdr> sh(eh.e_shnum);
+	if (fseek(f, (long)eh.e_shoff, SEEK_SET) != 0 || fread(sh.data(), sizeof(Elf64_Shdr), sh.size(), f) != sh.size()) {
+		fclose(f);
+		return;
+	}
+	for (const Elf64_Shdr &s : sh) {
+		if (s.sh_type != SHT_SYMTAB || s.sh_link >= sh.size() || s.sh_entsize != sizeof(Elf64_Sym))
+			continue;
+		const Elf64_Shdr &strSh = sh[s.sh_link];
+		std::vector<Elf64_Sym> syms(s.sh_size / sizeof(Elf64_Sym));
+		natStr.resize(strSh.sh_size + 1);
+		if (fseek(f, (long)s.sh_offset, SEEK_SET) != 0 || fread(syms.data(), sizeof(Elf64_Sym), syms.size(), f) != syms.size() ||
+			fseek(f, (long)strSh.sh_offset, SEEK_SET) != 0 || fread(natStr.data(), 1, strSh.sh_size, f) != strSh.sh_size) {
+			natStr.clear();
+			break;
+		}
+		natStr[strSh.sh_size] = 0;
+		for (const Elf64_Sym &sym : syms) {
+			if (ELF64_ST_TYPE(sym.st_info) == STT_FUNC && sym.st_value != 0 && sym.st_shndx != SHN_UNDEF && sym.st_name < strSh.sh_size)
+				natSyms.push_back({ (uintptr_t)sym.st_value, (uintptr_t)sym.st_size, sym.st_name });
+		}
+		break;
+	}
+	fclose(f);
+	std::sort(natSyms.begin(), natSyms.end(), [](const NatSym &a, const NatSym &b) { return a.start < b.start; });
+}
+
+// Function containing a host address in the davpsp binary. Returns nullptr when not found.
+static const char *NatSymLookup(uintptr_t pc, uintptr_t *start) {
+	LoadNatSyms();
+	if (natSyms.empty() || pc < natExeBase)
+		return nullptr;
+	const uintptr_t addr = natSymsDyn ? pc - natExeBase : pc;
+	auto it = std::upper_bound(natSyms.begin(), natSyms.end(), addr, [](uintptr_t a, const NatSym &s) { return a < s.start; });
+	if (it == natSyms.begin())
+		return nullptr;
+	--it;
+	if (it->size != 0 && addr >= it->start + it->size)
+		return nullptr;
+	*start = it->start;
+	const size_t index = it - natSyms.begin();
+	auto cached = natDemangled.find(index);
+	if (cached != natDemangled.end())
+		return cached->second.c_str();
+	const char *mangled = natStr.data() + it->name;
+	int status = 0;
+	char *demangled = abi::__cxa_demangle(mangled, nullptr, nullptr, &status);
+	std::string name = (status == 0 && demangled) ? demangled : mangled;
+	free(demangled);
+	return natDemangled.emplace(index, std::move(name)).first->second.c_str();
+}
+#endif
+
 // Groups the samples of the last interval by guest function and writes the top ones.
 static void WriteHotPc(FILE *f, double t) {
 	if (!hotPcEnabled)
@@ -293,8 +476,9 @@ static void WriteHotPc(FILE *f, double t) {
 
 	unsigned int samples = 0, native = 0, jitOther = 0;
 	std::unordered_map<uint32_t, unsigned int> byGuest;
-	// Native samples: (profiler category, module, 64-byte block offset from the module's load address).
-	std::map<std::tuple<int, std::string, uintptr_t>, unsigned int> byNative;
+	// Native samples: (profiler category, module, 64-byte block offset from the module's load address, resolved).
+	// Samples in the davpsp binary are grouped by function (resolved = true, offset = function start, name in the string).
+	std::map<std::tuple<int, std::string, uintptr_t, bool>, unsigned int> byNative;
 	static std::map<std::string, uintptr_t> modulesSeen;
 	JitBlockCache *blocks = MIPSComp::jit ? MIPSComp::jit->GetBlockCache() : nullptr;
 	for (const auto &it : byHost) {
@@ -314,7 +498,13 @@ static void WriteHotPc(FILE *f, double t) {
 					fprintf(f, "# hotnat module %s base=0x%lx path=%s\n", module.c_str(), (unsigned long)(uintptr_t)info.dli_fbase, info.dli_fname);
 				}
 			}
-			byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F)] += it.second;
+			uintptr_t symStart = 0;
+			LoadNatSyms();
+			const char *symName = (info.dli_fname && (uintptr_t)info.dli_fbase == natExeBase) ? NatSymLookup(it.first.first, &symStart) : nullptr;
+			if (symName)
+				byNative[std::make_tuple(it.first.second, std::string(symName), symStart, true)] += it.second;
+			else
+				byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F, false)] += it.second;
 			continue;
 		}
 		// Guest address lookups are cached across intervals (cleared every 10 s, in case blocks were recompiled).
@@ -356,14 +546,18 @@ static void WriteHotPc(FILE *f, double t) {
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", jitOther, "-", jitOther * 100.0 / samples, "jit dispatcher/stubs");
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", native, "-", native * 100.0 / samples, "native (HLE, GPU, other C++)");
 
-	std::vector<std::pair<std::tuple<int, std::string, uintptr_t>, unsigned int>> nat(byNative.begin(), byNative.end());
+	std::vector<std::pair<std::tuple<int, std::string, uintptr_t, bool>, unsigned int>> nat(byNative.begin(), byNative.end());
 	std::sort(nat.begin(), nat.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
 	unsigned int shown = 0;
 	for (int i = 0; i < (int)nat.size() && i < HOTNAT_TOP_N; i++) {
 		const int cat = std::get<0>(nat[i].first);
 		const char *catName = cat >= 0 ? Profiler_GetCategoryName(cat) : "none";
-		fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s %s+0x%06lx\n", t, "hotnat", i + 1, nat[i].second, "-",
-			nat[i].second * 100.0 / samples, catName ? catName : "?", std::get<1>(nat[i].first).c_str(), (unsigned long)std::get<2>(nat[i].first));
+		if (std::get<3>(nat[i].first))
+			fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s @0x%06lx %s\n", t, "hotnat", i + 1, nat[i].second, "-",
+				nat[i].second * 100.0 / samples, catName ? catName : "?", (unsigned long)std::get<2>(nat[i].first), std::get<1>(nat[i].first).c_str());
+		else
+			fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s %s+0x%06lx\n", t, "hotnat", i + 1, nat[i].second, "-",
+				nat[i].second * 100.0 / samples, catName ? catName : "?", std::get<1>(nat[i].first).c_str(), (unsigned long)std::get<2>(nat[i].first));
 		shown += nat[i].second;
 	}
 	if (native > shown)
@@ -975,8 +1169,11 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 
 	if (FILE *f = DetailLog()) {
 		const double t = LogTime();
+		GeWorker::Barrier("stats");  // the GE counters below are written by the GE thread
 		WriteHleAndInterp(f, t, secs);
 		WriteGeStats(f, t, secs);
+		WriteGpuSteps(f, t, secs);
+		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);
 		fflush(f);
 	}

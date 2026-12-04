@@ -51,6 +51,10 @@ inline void AddPresent(double seconds) {
 	}
 }
 
+// GPU time per Vulkan step (render pass, copy, blit, readback), from timestamp queries. Set by Core/PerfCounters
+// in the diagnostics build; when set, the Vulkan backend turns timestamps on every frame.
+inline void (*g_gpuStepCallback)(const char *description, double milliseconds) = nullptr;
+
 inline void AddSyncWait(double seconds) {
 	g_syncWaitNs.fetch_add(SecondsToNs(seconds), std::memory_order_relaxed);
 }

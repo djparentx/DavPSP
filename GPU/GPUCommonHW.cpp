@@ -513,6 +513,7 @@ void GPUCommonHW::BeginHostFrame(const DisplayLayoutConfig &config) {
 }
 
 void GPUCommonHW::SetDisplayFramebuffer(u32 framebuf, u32 stride, GEBufferFormat format) {
+	GeWorker::Barrier("SetDisplayFramebuffer");  // DavPSP GE thread
 	framebufferManager_->SetDisplayFramebuffer(framebuf, stride, format);
 	NotifyDisplay(framebuf, stride, format);
 }
@@ -532,6 +533,7 @@ void GPUCommonHW::PreExecuteOp(u32 op, u32 diff) {
 }
 
 void GPUCommonHW::PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) {
+	GeWorker::Barrier("PrepareCopyDisplayToOutput");  // DavPSP GE thread
 	drawEngineCommon_->FlushQueuedDepth();
 	// Flush anything left over.
 	drawEngineCommon_->Flush();
@@ -543,6 +545,7 @@ void GPUCommonHW::PrepareCopyDisplayToOutput(const DisplayLayoutConfig &config) 
 }
 
 void GPUCommonHW::CopyDisplayToOutput(const DisplayLayoutConfig &config) {
+	GeWorker::Barrier("CopyDisplayToOutput");  // DavPSP GE thread
 	framebufferManager_->CopyDisplayToOutput(config);
 	curFramebufferDirty_ = false;
 }
@@ -552,6 +555,7 @@ bool GPUCommonHW::PresentedThisFrame() const {
 }
 
 void GPUCommonHW::DoState(PointerWrap &p) {
+	GeWorker::Barrier("DoState");  // DavPSP GE thread
 	GPUCommon::DoState(p);
 
 	// TODO: Some of these things may not be necessary.
@@ -784,6 +788,7 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
 }
 
 void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) {
+	GeWorker::Barrier("InvalidateCache");  // DavPSP GE thread
 	if (size > 0)
 		textureCache_->Invalidate(addr, size, type);
 	else
@@ -799,6 +804,7 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 }
 
 bool GPUCommonHW::FramebufferDirty() {
+	GeWorker::Barrier("FramebufferDirty");  // DavPSP GE thread
 	if (!framebufferManager_)
 		return true;
 	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
@@ -811,6 +817,7 @@ bool GPUCommonHW::FramebufferDirty() {
 }
 
 bool GPUCommonHW::FramebufferReallyDirty() {
+	GeWorker::Barrier("FramebufferReallyDirty");  // DavPSP GE thread
 	if (!framebufferManager_)
 		return true;
 	VirtualFramebuffer *vfb = framebufferManager_->GetDisplayVFB();
@@ -1811,11 +1818,18 @@ void GPUCommonHW::Execute_TexFlush(u32 op, u32 diff) {
 }
 
 u32 GPUCommonHW::DrawSync(int mode) {
+	// DavPSP GE thread: a poll (mode 1) while the GE thread is drawing answers DRAWING without waiting for it.
+	if (mode == 1 && GeWorker::Enabled() && GeWorker::IsBusy()) {
+		gpuStats.numDrawSyncs++;
+		return PSP_GE_LIST_DRAWING;
+	}
+	GeWorker::Barrier("DrawSync");
 	drawEngineCommon_->FlushQueuedDepth();
 	return GPUCommon::DrawSync(mode);
 }
 
 int GPUCommonHW::ListSync(int listid, int mode) {
+	GeWorker::Barrier("ListSync");  // DavPSP GE thread
 	drawEngineCommon_->FlushQueuedDepth();
 	return GPUCommon::ListSync(listid, mode);
 }

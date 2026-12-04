@@ -709,7 +709,12 @@ std::string VulkanQueueRunner::StepToString(VulkanContext *vulkan, const VKRStep
 		int actual_w = step.render.renderArea.extent.width;
 		int actual_h = step.render.renderArea.extent.height;
 		const char *renderCmd = GetRPTypeName(step.render.renderPassType);
-		snprintf(buffer, sizeof(buffer), "%s %s %s (draws: %d, %dx%d/%dx%d)", renderCmd, step.tag, step.render.framebuffer ? step.render.framebuffer->Tag() : "", step.render.numDraws, actual_w, actual_h, w, h);
+		// DavPSP: load (K keep, C clear, D don't care) and store (S store, D don't care) for color/depth/stencil.
+		static const char loadChar[3] = { 'K', 'C', 'D' };
+		static const char storeChar[2] = { 'S', 'D' };
+		snprintf(buffer, sizeof(buffer), "%s %s %s (draws: %d, %dx%d/%dx%d) L:%c%c%c S:%c%c%c", renderCmd, step.tag, step.render.framebuffer ? step.render.framebuffer->Tag() : "", step.render.numDraws, actual_w, actual_h, w, h,
+			loadChar[(int)step.render.colorLoad % 3], loadChar[(int)step.render.depthLoad % 3], loadChar[(int)step.render.stencilLoad % 3],
+			storeChar[(int)step.render.colorStore % 2], storeChar[(int)step.render.depthStore % 2], storeChar[(int)step.render.stencilStore % 2]);
 		break;
 	}
 	case VKRStepType::COPY:

@@ -776,6 +776,9 @@ void VulkanRenderManager::BeginFrame(bool enableProfiling, bool enableLogProfile
 				for (int i = 0; i < numQueries - 1; i++) {
 					uint64_t diff = (queryResults[i + 1] - queryResults[i]) & timestampDiffMask;
 					double milliseconds = (double)diff * timestampConversionFactor;
+					// DavPSP diagnostics: GPU time of each step (the first entry is the init command buffer).
+					if (perf::g_gpuStepCallback)
+						perf::g_gpuStepCallback(i == 0 ? "INIT" : frameData.profile.timestampDescriptions[i + 1].c_str(), milliseconds);
 
 					// Can't use SimpleStat for these very easily since these are dynamic per frame.
 					// Only the first one is static, the initCmd.

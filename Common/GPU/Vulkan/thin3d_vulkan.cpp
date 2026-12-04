@@ -26,6 +26,7 @@
 #include "Common/Math/lin/matrix4x4.h"
 #include "Common/Data/Convert/SmallDataConvert.h"
 #include "Common/GPU/thin3d.h"
+#include "Common/System/PerfTimes.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanImage.h"
@@ -1156,7 +1157,9 @@ VKContext::~VKContext() {
 }
 
 void VKContext::BeginFrame(DebugFlags debugFlags) {
-	renderManager_.BeginFrame(debugFlags & DebugFlags::PROFILE_TIMESTAMPS, debugFlags & DebugFlags::PROFILE_SCOPES);
+	// DavPSP diagnostics: GPU timestamps every frame when Core/PerfCounters collects GPU step times.
+	const bool timestamps = (debugFlags & DebugFlags::PROFILE_TIMESTAMPS) || perf::g_gpuStepCallback != nullptr;
+	renderManager_.BeginFrame(timestamps, debugFlags & DebugFlags::PROFILE_SCOPES);
 	push_->BeginFrame();
 }
 

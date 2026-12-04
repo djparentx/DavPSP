@@ -32,6 +32,7 @@
 #include "Core/Config.h"
 #include "Core/HLE/sceKernelThread.h"
 #include "Core/MIPS/MIPS.h"
+#include "GPU/GeWorker.h"
 
 static const int initialHz = 222000000;
 int CPU_HZ = 222000000;
@@ -392,6 +393,8 @@ void ForceCheck()
 
 void Advance() {
 	PROFILE_THIS_SCOPE("advance");
+	// DavPSP GE thread: GE interrupts and syncs the GE thread deferred become CoreTiming events here.
+	GeWorker::DrainDeferred();
 	int cyclesExecuted = slicelength - currentMIPS->downcount;
 	globalTimer += cyclesExecuted;
 	currentMIPS->downcount = slicelength;

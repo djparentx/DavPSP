@@ -41,6 +41,7 @@
 #include "GPU/GPUState.h"
 #include "GPU/GPUCommon.h"
 #include "Core/PerfCounters.h"  // TEMPORARY diagnostics
+#include "GPU/GeWorker.h"
 
 static const int LIST_ID_MAGIC = 0x35000000;
 
@@ -67,6 +68,7 @@ public:
 	GeIntrHandler() : IntrHandler(PSP_GE_INTR) {}
 
 	bool run(PendingInterrupt& pend) override {
+		GeWorker::Barrier("GeIntr.run");  // DavPSP GE thread
 		if (ge_pending_cb.empty()) {
 			ERROR_LOG_REPORT(Log::sceGe, "Unable to run GE interrupt: no pending interrupt");
 			return false;
@@ -153,6 +155,7 @@ public:
 	}
 
 	void handleResult(PendingInterrupt& pend) override {
+		GeWorker::Barrier("GeIntr.handleResult");  // DavPSP GE thread
 		GeInterruptData intrdata = ge_pending_cb.front();
 		ge_pending_cb.pop_front();
 
@@ -274,6 +277,11 @@ void __GeShutdown() {
 }
 
 bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
+	// DavPSP GE thread: CoreTiming is not thread-safe, so the GE thread defers this to the emulation thread.
+	if (GeWorker::OnWorker()) {
+		GeWorker::Defer([=]() { __GeTriggerSync(type, id, atTicks); });
+		return true;
+	}
 	u64 userdata = (u64)id << 32 | (u64)type;
 	s64 future = atTicks - CoreTiming::GetTicks();
 	if (type == GPU_SYNC_DRAW) {
@@ -286,6 +294,11 @@ bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
 }
 
 bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
+	// DavPSP GE thread: deferred to the emulation thread (pending interrupt list and CoreTiming event, in order).
+	if (GeWorker::OnWorker()) {
+		GeWorker::Defer([=]() { __GeTriggerInterrupt(listid, pc, atTicks); });
+		return true;
+	}
 	GeInterruptData intrdata;
 	intrdata.listid = listid;
 	intrdata.pc = pc;
@@ -423,13 +436,15 @@ static int sceGeListUpdateStallAddr(u32 displayListID, u32 stallAddress) {
 
 // 0 : wait for completion. 1:check and return
 int sceGeListSync(u32 displayListID, u32 mode) {
-	perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
+	if (!GeWorker::Enabled())
+		perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
 	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
 	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
 }
 
 static u32 sceGeDrawSync(u32 mode) {
-	perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
+	if (!GeWorker::Enabled())
+		perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
 	//wait/check entire drawing state
 	if (PSP_CoreParameter().compat.flags().DrawSyncEatCycles)
 		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
@@ -532,6 +547,7 @@ static int sceGeUnsetCallback(u32 cbID) {
 // Points to 512 32-bit words, where we can probably layout the context however we want
 // unless some insane game pokes it and relies on it...
 u32 sceGeSaveContext(u32 ctxAddr) {
+	GeWorker::Barrier("sceGeSaveContext");  // DavPSP GE thread
 	if (gpu->BusyDrawing()) {
 		// Real error code.
 		return hleLogWarning(Log::sceGe, -1, "lists in process, aborting");
@@ -548,6 +564,7 @@ u32 sceGeSaveContext(u32 ctxAddr) {
 }
 
 u32 sceGeRestoreContext(u32 ctxAddr) {
+	GeWorker::Barrier("sceGeRestoreContext");  // DavPSP GE thread
 	if (gpu->BusyDrawing()) {
 		return hleLogWarning(Log::sceGe, SCE_KERNEL_ERROR_BUSY, "lists in process, aborting");
 	}
@@ -576,6 +593,7 @@ static int sceGeGetMtx(int type, u32 matrixPtr) {
 }
 
 static u32 sceGeGetCmd(int cmd) {
+	GeWorker::Barrier("sceGeGetCmd");  // DavPSP GE thread
 	if (cmd >= 0 && cmd < (int)ARRAY_SIZE(gstate.cmdmem)) {
 		// Does not mask away the high bits.  But matrix regs don't read back.
 		u32 val = gstate.cmdmem[cmd];
