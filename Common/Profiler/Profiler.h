@@ -26,6 +26,8 @@ void Profiler_GetSlowestHistory(int category, int *slowestThreads, float *data, 
 void Profiler_GetHistory(int category, int thread, float *data, int count);
 // One history value: framesAgo 0 is the newest entry (the same one Profiler_GetHistory puts at data[count - 1]).
 float Profiler_GetHistoryEntry(int category, int thread, int framesAgo);
+// DavPSP diagnostics: the category open on the calling thread right now, or -1. Safe in a signal handler on that thread.
+int Profiler_GetCurrentCategory();
 
 class ProfileThis {
 public:

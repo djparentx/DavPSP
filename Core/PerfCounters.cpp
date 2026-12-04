@@ -31,6 +31,9 @@
 #include <signal.h>
 #include <sys/syscall.h>
 #include <ucontext.h>
+#include <dlfcn.h>
+#include <map>
+#include <tuple>
 #include <unistd.h>
 #define DAVPSP_HOTPC_SUPPORTED 1
 #endif
@@ -200,6 +203,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
+			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -213,7 +217,9 @@ static double LogTime() {
 
 // Hot PC sampler (DAVPSP_HOTPC=1): SIGPROF every 1 ms of emulation thread CPU time.
 static constexpr uint32_t HOTPC_RING = 4096;
+static constexpr int HOTNAT_TOP_N = 40;
 static uintptr_t hotPcRing[HOTPC_RING];
+static int16_t hotPcCatRing[HOTPC_RING];  // Profiler category open when the sample was taken.
 static std::atomic<uint32_t> hotPcWrite{ 0 };
 static uint32_t hotPcRead;
 static bool hotPcEnabled;
@@ -231,6 +237,7 @@ static void HotPcSignal(int, siginfo_t *, void *ctx) {
 #endif
 	const uint32_t w = hotPcWrite.load(std::memory_order_relaxed);
 	hotPcRing[w % HOTPC_RING] = pc;
+	hotPcCatRing[w % HOTPC_RING] = (int16_t)Profiler_GetCurrentCategory();
 	hotPcWrite.store(w + 1, std::memory_order_release);
 }
 #endif
@@ -277,19 +284,35 @@ static void WriteHotPc(FILE *f, double t) {
 	const uint32_t w = hotPcWrite.load(std::memory_order_acquire);
 	if (w - hotPcRead > HOTPC_RING)
 		hotPcRead = w - HOTPC_RING;
-	std::unordered_map<uintptr_t, unsigned int> byHost;
+	std::map<std::pair<uintptr_t, int>, unsigned int> byHost;
 	for (uint32_t i = hotPcRead; i != w; i++)
-		byHost[hotPcRing[i % HOTPC_RING]]++;
+		byHost[{ hotPcRing[i % HOTPC_RING], hotPcCatRing[i % HOTPC_RING] }]++;
 	hotPcRead = w;
 
 	unsigned int samples = 0, native = 0, jitOther = 0;
 	std::unordered_map<uint32_t, unsigned int> byGuest;
+	// Native samples: (profiler category, module, 64-byte block offset from the module's load address).
+	std::map<std::tuple<int, std::string, uintptr_t>, unsigned int> byNative;
+	static std::map<std::string, uintptr_t> modulesSeen;
 	JitBlockCache *blocks = MIPSComp::jit ? MIPSComp::jit->GetBlockCache() : nullptr;
 	for (const auto &it : byHost) {
 		samples += it.second;
-		const u8 *ptr = (const u8 *)it.first;
+		const u8 *ptr = (const u8 *)it.first.first;
 		if (!MIPSComp::jit || !blocks || !MIPSComp::jit->CodeInRange(ptr)) {
 			native += it.second;
+			Dl_info info{};
+			std::string module = "?";
+			uintptr_t offset = it.first.first;
+			if (dladdr((const void *)it.first.first, &info) != 0 && info.dli_fname) {
+				const char *slash = strrchr(info.dli_fname, '/');
+				module = slash ? slash + 1 : info.dli_fname;
+				offset = it.first.first - (uintptr_t)info.dli_fbase;
+				if (modulesSeen.find(module) == modulesSeen.end()) {
+					modulesSeen[module] = (uintptr_t)info.dli_fbase;
+					fprintf(f, "# hotnat module %s base=0x%lx path=%s\n", module.c_str(), (unsigned long)(uintptr_t)info.dli_fbase, info.dli_fname);
+				}
+			}
+			byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F)] += it.second;
 			continue;
 		}
 		const u32 addr = blocks->GetAddressFromBlockPtr(ptr);
@@ -316,6 +339,19 @@ static void WriteHotPc(FILE *f, double t) {
 	}
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", jitOther, "-", jitOther * 100.0 / samples, "jit dispatcher/stubs");
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", native, "-", native * 100.0 / samples, "native (HLE, GPU, other C++)");
+
+	std::vector<std::pair<std::tuple<int, std::string, uintptr_t>, unsigned int>> nat(byNative.begin(), byNative.end());
+	std::sort(nat.begin(), nat.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	unsigned int shown = 0;
+	for (int i = 0; i < (int)nat.size() && i < HOTNAT_TOP_N; i++) {
+		const int cat = std::get<0>(nat[i].first);
+		const char *catName = cat >= 0 ? Profiler_GetCategoryName(cat) : "none";
+		fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s %s+0x%06lx\n", t, "hotnat", i + 1, nat[i].second, "-",
+			nat[i].second * 100.0 / samples, catName ? catName : "?", std::get<1>(nat[i].first).c_str(), (unsigned long)std::get<2>(nat[i].first));
+		shown += nat[i].second;
+	}
+	if (native > shown)
+		fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotnat", "-", native - shown, "-", (native - shown) * 100.0 / samples, "-", "rest");
 }
 
 // ---- GE diagnostics ----

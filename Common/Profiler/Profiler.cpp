@@ -110,6 +110,16 @@ static int internal_profiler_find_thread() {
 	return threadIdAfterLast - 1;
 }
 
+int Profiler_GetCurrentCategory() {
+	const int thread_id = profilerThreadId;
+	if (thread_id < 0 || thread_id >= MAX_THREADS)
+		return -1;
+	const int d = profiler.depth[thread_id];
+	if (d <= 0 || d >= MAX_DEPTH)
+		return -1;
+	return profiler.parentCategory[thread_id][d];
+}
+
 int internal_profiler_find_cat(const char *category_name, bool create_missing) {
 	int i;
 	for (i = 0; i < MAX_CATEGORIES; i++) {
