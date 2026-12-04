@@ -600,7 +600,8 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 			// was invalidated since (STATUS_HASH_DIRTY) or a CLUT sibling failed its hash. Videos are always hashed.
 			if (rehash && entry->GetHashStatus() == TexCacheEntry::STATUS_UNRELIABLE && !clutRecheck &&
 				(entry->status & (TexCacheEntry::STATUS_HASH_DIRTY | TexCacheEntry::STATUS_VIDEO)) == 0 &&
-				entry->lastHashFrame == (int)gpuStats.numFlips && entry->bufw == bufw && !IsVideo(entry->addr)) {
+				entry->lastHashFrame == (int)gpuStats.numFlips && entry->hashGeneration == hashGeneration_ &&
+				entry->bufw == bufw && !IsVideo(entry->addr)) {
 				rehash = false;
 				// TEMPORARY diagnostics: count skips and check one in 64 with a real hash. A changed hash is
 				// counted as a miss and the texture is rehashed normally.
@@ -2199,6 +2200,7 @@ void TextureCacheCommon::ApplyTexture(bool doBind) {
 			bool swizzled = gstate.isTextureSwizzled();
 			entry->fullhash = QuickTexHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, GETextureFormat(entry->format), entry);
 			entry->lastHashFrame = gpuStats.numFlips;
+			entry->hashGeneration = hashGeneration_;
 			entry->status &= ~TexCacheEntry::STATUS_HASH_DIRTY;
 
 			// TODO: Here we could check the secondary cache; maybe the texture is in there?
@@ -2634,6 +2636,7 @@ bool TextureCacheCommon::CheckFullHash(TexCacheEntry *entry, bool &doDelete) {
 		fullhash = QuickTexHash(replacer_, entry->addr, entry->bufw, w, h, swizzled, GETextureFormat(entry->format), entry);
 	}
 	entry->lastHashFrame = gpuStats.numFlips;
+	entry->hashGeneration = hashGeneration_;
 	entry->status &= ~TexCacheEntry::STATUS_HASH_DIRTY;
 
 	if (fullhash == entry->fullhash) {
@@ -2785,11 +2788,10 @@ void TextureCacheCommon::Invalidate(u32 addr, int size, GPUInvalidationType type
 }
 
 void TextureCacheCommon::InvalidateAll(GPUInvalidationType /*unused*/) {
-	// If we're hashing every use, without backoff, mark everything for the once-per-frame hash skip (DavPSP).
+	// If we're hashing every use, without backoff, invalidate every texture's once-per-frame hash skip
+	// in O(1): textures hashed under an older generation are rehashed on their next use (DavPSP).
 	if (!g_Config.bTextureBackoffCache) {
-		for (auto &iter : cache_) {
-			iter.second->status |= TexCacheEntry::STATUS_HASH_DIRTY;
-		}
+		hashGeneration_++;
 		return;
 	}
 
