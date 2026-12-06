@@ -151,6 +151,7 @@ static std::string lastLoggedGame;
 
 // Per interval counters
 static unsigned int jitBlocksCompiled, jitBlocksDestroyed, jitCacheClears;
+static unsigned int jitClearGen;  // JIT cache clears since start (never reset).
 static unsigned long long jitBlocksTotal, jitBlocksAtHostFrame;
 static double invCount[INV_SRC_COUNT];
 static double invMs[INV_SRC_COUNT];
@@ -300,6 +301,8 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
+			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16) and calls from threads with no free slot.\n");
+			fprintf(detailLog, "# lrnat/lrge: samples in libc on the emulation/GE thread by (libc function <- caller from the link register), %% of the thread's samples; the caller is exact for leaf functions such as memcpy.\n");
 			fprintf(detailLog, "# swxf: software-transform draws per second by reason (first that holds): config = hardware transform off, through = through mode, rect = rectangles, points, lines = lines/line strip, flat = flat shading without provoking-vertex support; d = draws/s, v = vertices/s.\n");
 			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
 			fprintf(detailLog, "# getsim: GE thread estimate. syncs/s and waits/s in the count columns; real = host time of the interval, cpu = time not processing display lists, ge = display list processing, wait = time the CPU would wait in sceGeDrawSync/ListSync if the GE ran on its own core, sim = max(cpu + wait, ge), speedup = real / sim, backlog = GE work still queued at the end. Upper estimate: other GE dependencies are not modeled.\n");
@@ -322,6 +325,7 @@ static constexpr uint32_t HOTPC_RING = 4096;
 static constexpr int HOTNAT_TOP_N = 200;
 static uintptr_t hotPcRing[HOTPC_RING];
 static int16_t hotPcCatRing[HOTPC_RING];  // Profiler category open when the sample was taken.
+static uintptr_t hotPcLrRing[HOTPC_RING];  // Link register at the sample: the caller, for leaf functions such as memcpy.
 static std::atomic<uint32_t> hotPcWrite{ 0 };
 static uint32_t hotPcRead;
 static bool hotPcEnabled;
@@ -330,6 +334,7 @@ static bool hotPcTried;
 static constexpr int HOTGE_TOP_N = 100;
 static uintptr_t hotGeRing[HOTPC_RING];
 static int16_t hotGeCatRing[HOTPC_RING];
+static uintptr_t hotGeLrRing[HOTPC_RING];
 static std::atomic<uint32_t> hotGeWrite{ 0 };
 static uint32_t hotGeRead;
 static thread_local bool t_hotIsGe;
@@ -347,15 +352,19 @@ static void HotPcSignal(int, siginfo_t *, void *ctx) {
 	const ucontext_t *uc = (const ucontext_t *)ctx;
 #if defined(__aarch64__)
 	const uintptr_t pc = (uintptr_t)uc->uc_mcontext.pc;
+	const uintptr_t lr = (uintptr_t)uc->uc_mcontext.regs[30];
 #else
 	const uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
+	const uintptr_t lr = 0;
 #endif
 	uintptr_t *ring = t_hotIsGe ? hotGeRing : hotPcRing;
 	int16_t *catRing = t_hotIsGe ? hotGeCatRing : hotPcCatRing;
+	uintptr_t *lrRing = t_hotIsGe ? hotGeLrRing : hotPcLrRing;
 	std::atomic<uint32_t> &write = t_hotIsGe ? hotGeWrite : hotPcWrite;
 	const uint32_t w = write.load(std::memory_order_relaxed);
 	ring[w % HOTPC_RING] = pc;
 	catRing[w % HOTPC_RING] = (int16_t)Profiler_GetCurrentCategory();
+	lrRing[w % HOTPC_RING] = lr;
 	write.store(w + 1, std::memory_order_release);
 }
 
@@ -420,6 +429,9 @@ static void StartHotPc() {
 	hotPcTried = true;
 	const char *env = getenv("DAVPSP_HOTPC");
 	if (!env || strcmp(env, "1") != 0)
+		return;
+	const char *diagOff = getenv("DAVPSP_DIAGOFF");
+	if (diagOff && strcmp(diagOff, "1") == 0)
 		return;
 #ifdef DAVPSP_HOTPC_SUPPORTED
 	struct sigaction sa{};
@@ -594,6 +606,76 @@ static const char *NatSymLookup(uintptr_t pc, uintptr_t *start) {
 }
 #endif
 
+// Name of a native address: davpsp function, module:symbol, or module+64-byte block offset (anon = no module, generated code).
+// Names are cached by address; *isLibc is set when the address is in libc.
+static std::string NativeName(uintptr_t addr, bool *isLibc) {
+	struct Entry {
+		std::string name;
+		bool libc;
+	};
+	static std::unordered_map<uintptr_t, Entry> cache;
+	auto it = cache.find(addr);
+	if (it != cache.end()) {
+		*isLibc = it->second.libc;
+		return it->second.name;
+	}
+	Entry e{ "anon", false };
+	Dl_info info{};
+	if (dladdr((const void *)addr, &info) != 0 && info.dli_fname) {
+		const char *slash = strrchr(info.dli_fname, '/');
+		const char *module = slash ? slash + 1 : info.dli_fname;
+		e.libc = strncmp(module, "libc.so", 7) == 0;
+		uintptr_t symStart = 0;
+		LoadNatSyms();
+		const char *symName = (uintptr_t)info.dli_fbase == natExeBase ? NatSymLookup(addr, &symStart) : nullptr;
+		std::string dynName;
+		char buf[64];
+		if (symName) {
+			e.name = symName;
+		} else if (DynSymName(info, addr, &dynName, &symStart)) {
+			e.name = dynName;
+		} else {
+			snprintf(buf, sizeof(buf), "+0x%06lx", (unsigned long)((addr - (uintptr_t)info.dli_fbase) & ~(uintptr_t)0x3F));
+			e.name = std::string(module) + buf;
+		}
+	} else {
+		char buf[64];
+		snprintf(buf, sizeof(buf), "anon+0x%lx", (unsigned long)(addr & ~(uintptr_t)0x3F));
+		e.name = buf;
+	}
+	*isLibc = e.libc;
+	cache[addr] = e;
+	return e.name;
+}
+
+// Samples in libc, grouped by (libc function, caller from the link register), top LIBC_CALLERS_N, % of all the thread's samples.
+// The caller is exact for leaf functions (memcpy, memset, strlen ...); for others it is the last call they made.
+static constexpr int LIBC_CALLERS_N = 20;
+static void WriteLibcCallers(FILE *f, double t, const char *kind, const uintptr_t *ring, const uintptr_t *lrRing, uint32_t from, uint32_t to) {
+	if (to == from)
+		return;
+	std::map<std::pair<uintptr_t, uintptr_t>, unsigned int> byPair;
+	for (uint32_t i = from; i != to; i++)
+		byPair[{ ring[i % HOTPC_RING], lrRing[i % HOTPC_RING] }]++;
+	std::map<std::pair<std::string, std::string>, unsigned int> byName;
+	for (const auto &it : byPair) {
+		bool libc = false;
+		std::string callee = NativeName(it.first.first, &libc);
+		if (!libc)
+			continue;
+		bool callerLibc = false;
+		std::string caller = it.first.second ? NativeName(it.first.second, &callerLibc) : std::string("?");
+		byName[{ callee, caller }] += it.second;
+	}
+	std::vector<std::pair<std::pair<std::string, std::string>, unsigned int>> sorted(byName.begin(), byName.end());
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	const unsigned int samples = to - from;
+	for (int i = 0; i < (int)sorted.size() && i < LIBC_CALLERS_N; i++) {
+		fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %s <- %s\n", t, kind, i + 1, sorted[i].second, "-",
+			sorted[i].second * 100.0 / samples, sorted[i].first.first.c_str(), sorted[i].first.second.c_str());
+	}
+}
+
 // Groups the samples of the last interval by guest function and writes the top ones.
 static void WriteHotPc(FILE *f, double t) {
 	if (!hotPcEnabled)
@@ -604,6 +686,7 @@ static void WriteHotPc(FILE *f, double t) {
 	std::map<std::pair<uintptr_t, int>, unsigned int> byHost;
 	for (uint32_t i = hotPcRead; i != w; i++)
 		byHost[{ hotPcRing[i % HOTPC_RING], hotPcCatRing[i % HOTPC_RING] }]++;
+	const uint32_t libcFrom = hotPcRead;
 	hotPcRead = w;
 
 	unsigned int samples = 0, native = 0, jitOther = 0;
@@ -642,12 +725,12 @@ static void WriteHotPc(FILE *f, double t) {
 				byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F, false)] += it.second;
 			continue;
 		}
-		// Guest address lookups are cached across intervals (cleared every 10 s, in case blocks were recompiled).
+		// Guest address lookups are cached across intervals, cleared when the JIT cache is cleared (blocks recompiled).
 		static std::unordered_map<uintptr_t, u32> guestCache;
-		static double guestCacheTime = 0.0;
-		if (t - guestCacheTime >= 10.0) {
+		static unsigned int guestCacheGen = 0;
+		if (guestCacheGen != jitClearGen) {
 			guestCache.clear();
-			guestCacheTime = t;
+			guestCacheGen = jitClearGen;
 		}
 		u32 addr;
 		auto cached = guestCache.find(it.first.first);
@@ -697,6 +780,7 @@ static void WriteHotPc(FILE *f, double t) {
 	}
 	if (native > shown)
 		fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotnat", "-", native - shown, "-", (native - shown) * 100.0 / samples, "-", "rest");
+	WriteLibcCallers(f, t, "lrnat", hotPcRing, hotPcLrRing, libcFrom, w);
 }
 
 // GE thread samples of the last interval, grouped by (profiler category, function or module block), top HOTGE_TOP_N.
@@ -710,6 +794,7 @@ static void WriteHotGe(FILE *f, double t) {
 	std::map<std::pair<uintptr_t, int>, unsigned int> byHost;
 	for (uint32_t i = hotGeRead; i != w; i++)
 		byHost[{ hotGeRing[i % HOTPC_RING], hotGeCatRing[i % HOTPC_RING] }]++;
+	const uint32_t libcFrom = hotGeRead;
 	hotGeRead = w;
 	if (byHost.empty())
 		return;
@@ -754,6 +839,7 @@ static void WriteHotGe(FILE *f, double t) {
 	}
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotge", "-", samples - shown, "-", (samples - shown) * 100.0 / samples, "-", "rest");
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotge", "=", samples, "-", 100.0, "-", "total samples (1 per ms of GE thread CPU time)");
+	WriteLibcCallers(f, t, "lrge", hotGeRing, hotGeLrRing, libcFrom, w);
 #endif
 }
 
@@ -965,6 +1051,17 @@ static void WriteGeStats(FILE *f, double t, double s) {
 		swxfDraws[SWXF_CONFIG] / s, swxfVerts[SWXF_CONFIG] / s, swxfDraws[SWXF_THROUGH] / s, swxfVerts[SWXF_THROUGH] / s,
 		swxfDraws[SWXF_RECT] / s, swxfVerts[SWXF_RECT] / s, swxfDraws[SWXF_POINTS] / s, swxfVerts[SWXF_POINTS] / s,
 		swxfDraws[SWXF_LINES] / s, swxfVerts[SWXF_LINES] / s, swxfDraws[SWXF_FLAT] / s, swxfVerts[SWXF_FLAT] / s);
+	const unsigned int fbSame = g_fbBindSame.exchange(0, std::memory_order_relaxed);
+	const unsigned int fbNew = g_fbBindNewStep.exchange(0, std::memory_order_relaxed);
+	const unsigned long long fbScanned = g_fbBindScanned.exchange(0, std::memory_order_relaxed);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  same=%.0f/s newstep=%.0f/s scanned=%.0f/s scanned/same=%.1f\n",
+		t, "fbbind", "-", (fbSame + fbNew) / s, "-", "-", fbSame / s, fbNew / s, fbScanned / s,
+		fbSame ? (double)fbScanned / fbSame : 0.0);
+	int profThreads = 0;
+	unsigned int profOverflows = 0;
+	Profiler_GetThreadStats(&profThreads, &profOverflows);
+	fprintf(f, "%7.1f %-6s %4s %9d %9s %6s  overflow=%u (calls since start from threads with no free profiler slot)\n",
+		t, "profth", "-", profThreads, "-", "-", profOverflows);
 	// CLUT data for batching draws across palette changes.
 	unsigned int clutBindTotal = clutTexBinds[0] + clutTexBinds[1] + clutTexBinds[2] + clutTexBinds[3];
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  distinct=%u pal565=%u pal5551=%u pal4444=%u pal8888=%u avgbytes=%.0f binds=%.0f/s clut4=%u clut8=%u clut16=%u clut32=%u\n",
@@ -1326,12 +1423,13 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
 			g_Config.iInflightFrames, (int)hotPcEnabled,
-			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0);
+			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
+			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -1435,6 +1533,7 @@ void OnJitBlockDestroyed() {
 
 void OnJitCacheClear() {
 	jitCacheClears++;
+	jitClearGen++;
 }
 
 InvSourceScope::InvSourceScope(InvSource src) : prev_(invCurrent), start_(time_now_d()) {

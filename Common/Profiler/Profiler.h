@@ -28,6 +28,8 @@ void Profiler_GetHistory(int category, int thread, float *data, int count);
 float Profiler_GetHistoryEntry(int category, int thread, int framesAgo);
 // DavPSP diagnostics: the category open on the calling thread right now, or -1. Safe in a signal handler on that thread.
 int Profiler_GetCurrentCategory();
+// DavPSP diagnostics: profiler thread slots in use, and calls from threads that found no free slot.
+void Profiler_GetThreadStats(int *used, unsigned int *overflows);
 
 class ProfileThis {
 public:

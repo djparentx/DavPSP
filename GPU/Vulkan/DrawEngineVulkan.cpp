@@ -394,6 +394,11 @@ void DrawEngineVulkan::Flush() {
 	} else {
 		PROFILE_THIS_SCOPE("soft");
 		perf::OnSoftDraw(prim, gstate.isLightingEnabled());  // TEMPORARY diagnostics
+		// TEMPORARY diagnostics: software path time by kind (through mode, lines/line strip, other), as nested profiler categories.
+		static int softKindCat[3] = { -1, -1, -1 };
+		static const char *const softKindName[3] = { "soft_thru", "soft_lines", "soft_other" };
+		const int softKind = gstate.isModeThrough() ? 0 : (prim <= GE_PRIM_LINE_STRIP ? 1 : 2);
+		ProfileThis softKindScope(softKindName[softKind], &softKindCat[softKind]);
 		const VertexDecoder *swDec = dec_;
 		if (swDec->nweights != 0) {
 			u32 withSkinning = lastVType_ | (1 << 26);

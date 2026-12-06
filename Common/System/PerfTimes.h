@@ -55,6 +55,21 @@ inline void AddPresent(double seconds) {
 // in the diagnostics build; when set, the Vulkan backend turns timestamps on every frame.
 inline void (*g_gpuStepCallback)(const char *description, double milliseconds) = nullptr;
 
+// VulkanRenderManager::BindFramebufferAsRenderTarget (GE or emulation thread): rebinds of the framebuffer already being
+// rendered (with the number of step commands they scan) and binds that start a new render step.
+inline std::atomic<uint32_t> g_fbBindSame{ 0 };
+inline std::atomic<uint32_t> g_fbBindNewStep{ 0 };
+inline std::atomic<uint64_t> g_fbBindScanned{ 0 };
+
+inline void OnFbBind(bool sameFb, int commandsScanned) {
+	if (sameFb) {
+		g_fbBindSame.fetch_add(1, std::memory_order_relaxed);
+		g_fbBindScanned.fetch_add(commandsScanned > 0 ? (uint64_t)commandsScanned : 0, std::memory_order_relaxed);
+	} else {
+		g_fbBindNewStep.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
 inline void AddSyncWait(double seconds) {
 	g_syncWaitNs.fetch_add(SecondsToNs(seconds), std::memory_order_relaxed);
 }

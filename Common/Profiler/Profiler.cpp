@@ -3,6 +3,8 @@
 #include <mutex>
 #include <vector>
 #include <cstring>
+#include <cstdlib>
+#include <atomic>
 
 #include "ppsspp_config.h"
 
@@ -18,7 +20,7 @@
 // iOS did not support C++ thread_local before iOS 9
 #define MAX_THREADS 1     // Can be any number, represents concurrent threads calling the profiler.
 #else
-#define MAX_THREADS 8     // DavPSP: 8 (was 4), so the emulation, compile, IO and render threads each get their own slot.
+#define MAX_THREADS 16    // DavPSP: 16 (was 8). At 8, every GE thread sample had no profiler category; the profth log line shows slots in use.
 #endif
 #define HISTORY_SIZE 128 // Must be power of 2
 
@@ -74,6 +76,11 @@ static std::mutex categoriesLock;
 static int threadIdAfterLast = 0;
 static std::mutex threadsLock;
 static CategoryFrame *history;
+// DavPSP diagnostics: calls from threads that found no free slot (they share the last one, and get no category in samples).
+static std::atomic<unsigned int> profilerThreadOverflows{ 0 };
+// DavPSP diagnostics: DAVPSP_DIAGOFF=1 turns the profiler off (enter returns -1 at once), to measure speed without it.
+static bool profilerOff;
+
 #if MAX_THREADS > 1
 thread_local int profilerThreadId = -1;
 #else
@@ -91,6 +98,13 @@ void internal_profiler_init() {
 		}
 	}
 	history = new CategoryFrame[HISTORY_SIZE * MAX_THREADS];
+	const char *diagOff = getenv("DAVPSP_DIAGOFF");
+	profilerOff = diagOff && strcmp(diagOff, "1") == 0;
+}
+
+void Profiler_GetThreadStats(int *used, unsigned int *overflows) {
+	*used = threadIdAfterLast;
+	*overflows = profilerThreadOverflows.load(std::memory_order_relaxed);
 }
 
 static int internal_profiler_find_thread() {
@@ -107,6 +121,7 @@ static int internal_profiler_find_thread() {
 	}
 
 	// Just keep reusing the last one.
+	profilerThreadOverflows++;  // DavPSP diagnostics
 	return threadIdAfterLast - 1;
 }
 
@@ -163,6 +178,10 @@ int internal_profiler_enter(const char *category_name, int *out_thread_id) {
 }
 
 int internal_profiler_enter_cat(int category, int *out_thread_id) {
+	if (profilerOff) {
+		*out_thread_id = 0;
+		return -1;
+	}
 	int thread_id = internal_profiler_find_thread();
 	if (category == -1 || !history) {
 		return category;

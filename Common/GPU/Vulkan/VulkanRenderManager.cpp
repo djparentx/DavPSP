@@ -1036,6 +1036,7 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 		// However, if we do need a clear and there are no commands in the previous pass,
 		// we want the queuerunner to have the opportunity to merge, so we'll go ahead and make a new renderpass.
 		if (clearMask == 0 || !steps_.back()->commands.empty()) {
+			perf::OnFbBind(true, (int)steps_.back()->commands.size());  // TEMPORARY diagnostics
 			curRenderStep_ = steps_.back();
 			curStepHasViewport_ = false;
 			curStepHasScissor_ = false;
@@ -1058,6 +1059,8 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 			return;
 		}
 	}
+
+	perf::OnFbBind(false, 0);  // TEMPORARY diagnostics
 
 #ifdef _DEBUG
 	SanityCheckPassesOnAdd();
