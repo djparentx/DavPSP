@@ -155,7 +155,7 @@ static unsigned long long jitBlocksTotal, jitBlocksAtHostFrame;
 static double invCount[INV_SRC_COUNT];
 static double invMs[INV_SRC_COUNT];
 static double invHashCount;
-static InvSource invCurrent = INV_SRC_OTHER;
+static thread_local InvSource invCurrent = INV_SRC_OTHER;  // per thread: the GE thread runs invalidations too
 static double primSkin, primMorph;
 static unsigned int vtypeChanges, decoderMisses;
 static std::vector<uint32_t> vtypesSeen;
@@ -257,11 +257,11 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  busy/s=%.0f %s\n", t, "gebar", i + 1, rows[i].calls / s, rows[i].waitMs / s,
 			totalWait > 0.0 ? rows[i].waitMs * 100.0 / totalWait : 0.0, rows[i].busy / s, rows[i].who);
 	}
-	unsigned int posts = 0;
+	unsigned int posts = 0, queued = 0;
 	double workMs = 0.0;
-	GeWorker::TakeWorkStats(&posts, &workMs);
-	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s work/post=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
-		totalWait / s, posts ? workMs / posts : 0.0);
+	GeWorker::TakeWorkStats(&posts, &queued, &workMs);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s queued/s=%.0f work/job=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
+		totalWait / s, queued / s, (posts + queued) ? workMs / (posts + queued) : 0.0);
 }
 
 static void WriteGpuSteps(FILE *f, double t, double s) {
@@ -295,7 +295,7 @@ static FILE *DetailLog() {
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
 			g_gpuStepCallback = &OnGpuStep;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = lists posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, ms per post.\n");
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
@@ -303,6 +303,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
 			fprintf(detailLog, "# getsim: GE thread estimate. syncs/s and waits/s in the count columns; real = host time of the interval, cpu = time not processing display lists, ge = display list processing, wait = time the CPU would wait in sceGeDrawSync/ListSync if the GE ran on its own core, sim = max(cpu + wait, ge), speedup = real / sim, backlog = GE work still queued at the end. Upper estimate: other GE dependencies are not modeled.\n");
 			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
+			fprintf(detailLog, "# hotge: native code where the GE thread spends its CPU time (DAVPSP_GE_THREAD=1 and DAVPSP_HOTPC=1), same columns as hotnat; anon = generated code with no module (vertex decoder JIT). '=' line: samples in the second, 1 per ms of GE thread CPU time.\n");
 			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, then for the davpsp binary @function start offset + function name (from the binary's own symbol table), for other modules module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
@@ -324,9 +325,22 @@ static std::atomic<uint32_t> hotPcWrite{ 0 };
 static uint32_t hotPcRead;
 static bool hotPcEnabled;
 static bool hotPcTried;
+// GE thread samples (DAVPSP_GE_THREAD=1): same sampler, own ring, every 1 ms of GE thread CPU time.
+static constexpr int HOTGE_TOP_N = 100;
+static uintptr_t hotGeRing[HOTPC_RING];
+static int16_t hotGeCatRing[HOTPC_RING];
+static std::atomic<uint32_t> hotGeWrite{ 0 };
+static uint32_t hotGeRead;
+static thread_local bool t_hotIsGe;
 
 #ifdef DAVPSP_HOTPC_SUPPORTED
 static timer_t hotPcTimer;
+static std::mutex hotGeLock;
+static bool geThreadLive;
+static pthread_t geThreadHandle;
+static pid_t geThreadTid;
+static timer_t hotGeTimer;
+static bool hotGeTimerOn;
 
 static void HotPcSignal(int, siginfo_t *, void *ctx) {
 	const ucontext_t *uc = (const ucontext_t *)ctx;
@@ -335,12 +349,69 @@ static void HotPcSignal(int, siginfo_t *, void *ctx) {
 #else
 	const uintptr_t pc = (uintptr_t)uc->uc_mcontext.gregs[REG_RIP];
 #endif
-	const uint32_t w = hotPcWrite.load(std::memory_order_relaxed);
-	hotPcRing[w % HOTPC_RING] = pc;
-	hotPcCatRing[w % HOTPC_RING] = (int16_t)Profiler_GetCurrentCategory();
-	hotPcWrite.store(w + 1, std::memory_order_release);
+	uintptr_t *ring = t_hotIsGe ? hotGeRing : hotPcRing;
+	int16_t *catRing = t_hotIsGe ? hotGeCatRing : hotPcCatRing;
+	std::atomic<uint32_t> &write = t_hotIsGe ? hotGeWrite : hotPcWrite;
+	const uint32_t w = write.load(std::memory_order_relaxed);
+	ring[w % HOTPC_RING] = pc;
+	catRing[w % HOTPC_RING] = (int16_t)Profiler_GetCurrentCategory();
+	write.store(w + 1, std::memory_order_release);
+}
+
+// A 1 ms CPU-time timer for a thread, delivering SIGPROF to that thread.
+static bool CreateThreadTimer(pthread_t thread, pid_t tid, timer_t *timer) {
+	clockid_t cid;
+	if (pthread_getcpuclockid(thread, &cid) != 0)
+		return false;
+	struct sigevent sev{};
+	sev.sigev_notify = SIGEV_THREAD_ID;
+	sev.sigev_signo = SIGPROF;
+	sev._sigev_un._tid = tid;
+	if (timer_create(cid, &sev, timer) != 0)
+		return false;
+	struct itimerspec its{};
+	its.it_value.tv_nsec = 1000000;
+	its.it_interval.tv_nsec = 1000000;
+	if (timer_settime(*timer, 0, &its, nullptr) != 0) {
+		timer_delete(*timer);
+		return false;
+	}
+	return true;
+}
+
+// hotGeLock held. Starts GE thread sampling once both the sampler and the GE thread are up.
+static void StartGeTimerLocked() {
+	if (!hotPcEnabled || !geThreadLive || hotGeTimerOn)
+		return;
+	hotGeRead = hotGeWrite.load(std::memory_order_acquire);
+	hotGeTimerOn = CreateThreadTimer(geThreadHandle, geThreadTid, &hotGeTimer);
 }
 #endif
+
+void OnGeThreadStart() {
+	t_hotIsGe = true;
+#ifdef DAVPSP_HOTPC_SUPPORTED
+	std::lock_guard<std::mutex> guard(hotGeLock);
+	geThreadLive = true;
+	geThreadHandle = pthread_self();
+	geThreadTid = (pid_t)syscall(SYS_gettid);
+	StartGeTimerLocked();
+#endif
+}
+
+void OnGeThreadEnd() {
+#ifdef DAVPSP_HOTPC_SUPPORTED
+	std::lock_guard<std::mutex> guard(hotGeLock);
+	if (hotGeTimerOn)
+		timer_delete(hotGeTimer);
+	hotGeTimerOn = false;
+	geThreadLive = false;
+#endif
+}
+
+InvSource CurrentInvSource() {
+	return invCurrent;
+}
 
 static void StartHotPc() {
 	if (hotPcTried)
@@ -356,24 +427,12 @@ static void StartHotPc() {
 	sigemptyset(&sa.sa_mask);
 	if (sigaction(SIGPROF, &sa, nullptr) != 0)
 		return;
-	clockid_t cid;
-	if (pthread_getcpuclockid(pthread_self(), &cid) != 0)
+	if (!CreateThreadTimer(pthread_self(), (pid_t)syscall(SYS_gettid), &hotPcTimer))
 		return;
-	struct sigevent sev{};
-	sev.sigev_notify = SIGEV_THREAD_ID;
-	sev.sigev_signo = SIGPROF;
-	sev._sigev_un._tid = (pid_t)syscall(SYS_gettid);
-	if (timer_create(cid, &sev, &hotPcTimer) != 0)
-		return;
-	struct itimerspec its{};
-	its.it_value.tv_nsec = 1000000;
-	its.it_interval.tv_nsec = 1000000;
-	if (timer_settime(hotPcTimer, 0, &its, nullptr) != 0) {
-		timer_delete(hotPcTimer);
-		return;
-	}
 	hotPcRead = hotPcWrite.load(std::memory_order_acquire);
 	hotPcEnabled = true;
+	std::lock_guard<std::mutex> guard(hotGeLock);
+	StartGeTimerLocked();
 #endif
 }
 
@@ -562,6 +621,61 @@ static void WriteHotPc(FILE *f, double t) {
 	}
 	if (native > shown)
 		fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotnat", "-", native - shown, "-", (native - shown) * 100.0 / samples, "-", "rest");
+}
+
+// GE thread samples of the last interval, grouped by (profiler category, function or module block), top HOTGE_TOP_N.
+static void WriteHotGe(FILE *f, double t) {
+#ifdef DAVPSP_HOTPC_SUPPORTED
+	if (!hotPcEnabled)
+		return;
+	const uint32_t w = hotGeWrite.load(std::memory_order_acquire);
+	if (w - hotGeRead > HOTPC_RING)
+		hotGeRead = w - HOTPC_RING;
+	std::map<std::pair<uintptr_t, int>, unsigned int> byHost;
+	for (uint32_t i = hotGeRead; i != w; i++)
+		byHost[{ hotGeRing[i % HOTPC_RING], hotGeCatRing[i % HOTPC_RING] }]++;
+	hotGeRead = w;
+	if (byHost.empty())
+		return;
+	unsigned int samples = 0;
+	std::map<std::tuple<int, std::string, uintptr_t, bool>, unsigned int> byFunc;
+	LoadNatSyms();
+	for (const auto &it : byHost) {
+		samples += it.second;
+		Dl_info info{};
+		uintptr_t symStart = 0;
+		const char *symName = nullptr;
+		std::string module = "anon";  // no module: generated code (vertex decoder JIT)
+		uintptr_t offset = it.first.first & ~(uintptr_t)0x3F;
+		if (dladdr((const void *)it.first.first, &info) != 0 && info.dli_fname) {
+			if ((uintptr_t)info.dli_fbase == natExeBase)
+				symName = NatSymLookup(it.first.first, &symStart);
+			const char *slash = strrchr(info.dli_fname, '/');
+			module = slash ? slash + 1 : info.dli_fname;
+			offset = (it.first.first - (uintptr_t)info.dli_fbase) & ~(uintptr_t)0x3F;
+		}
+		if (symName)
+			byFunc[std::make_tuple(it.first.second, std::string(symName), symStart, true)] += it.second;
+		else
+			byFunc[std::make_tuple(it.first.second, module, offset, false)] += it.second;
+	}
+	std::vector<std::pair<std::tuple<int, std::string, uintptr_t, bool>, unsigned int>> sorted(byFunc.begin(), byFunc.end());
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	unsigned int shown = 0;
+	for (int i = 0; i < (int)sorted.size() && i < HOTGE_TOP_N; i++) {
+		const int cat = std::get<0>(sorted[i].first);
+		const char *catName = cat >= 0 ? Profiler_GetCategoryName(cat) : "none";
+		if (std::get<3>(sorted[i].first))
+			fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s @0x%06lx %s\n", t, "hotge", i + 1, sorted[i].second, "-",
+				sorted[i].second * 100.0 / samples, catName ? catName : "?", (unsigned long)std::get<2>(sorted[i].first), std::get<1>(sorted[i].first).c_str());
+		else
+			fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %-14s %s+0x%06lx\n", t, "hotge", i + 1, sorted[i].second, "-",
+				sorted[i].second * 100.0 / samples, catName ? catName : "?", std::get<1>(sorted[i].first).c_str(), (unsigned long)std::get<2>(sorted[i].first));
+		shown += sorted[i].second;
+	}
+	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotge", "-", samples - shown, "-", (samples - shown) * 100.0 / samples, "-", "rest");
+	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %-14s %s\n", t, "hotge", "=", samples, "-", 100.0, "-", "total samples (1 per ms of GE thread CPU time)");
+#endif
 }
 
 // ---- GE diagnostics ----
@@ -1175,6 +1289,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);
+		WriteHotGe(f, t);
 		fflush(f);
 	}
 }

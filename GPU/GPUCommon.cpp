@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -59,11 +60,8 @@ static std::condition_variable g_idleCv;
 static std::thread g_thread;
 static bool g_running;
 static bool g_quit;
-static bool g_pending;
-static std::atomic<bool> g_busy{ false };
-static void (*g_fn)(void *, uint64_t);
-static void *g_ctx;
-static uint64_t g_ticks;
+static std::deque<std::function<void()>> g_jobs;  // run in order
+static std::atomic<bool> g_busy{ false };          // jobs queued or running
 static thread_local bool t_onWorker;
 
 static std::mutex g_deferLock;
@@ -78,6 +76,7 @@ struct BarrierTally {
 static std::mutex g_statLock;
 static std::map<const char *, BarrierTally> g_barrierStats;
 static unsigned int g_posts;
+static unsigned int g_queued;
 static double g_workMs;
 
 void Configure(bool vulkan) {
@@ -92,48 +91,60 @@ bool Enabled() {
 static void WorkerMain() {
 	SetCurrentThreadName("GeThread");
 	t_onWorker = true;
+	perf::OnGeThreadStart();
 	std::unique_lock<std::mutex> lk(g_lock);
 	while (true) {
-		g_workCv.wait(lk, [] { return g_pending || g_quit; });
-		if (g_pending) {
-			g_pending = false;
-			void (*fn)(void *, uint64_t) = g_fn;
-			void *ctx = g_ctx;
-			const uint64_t ticks = g_ticks;
-			lk.unlock();
-			const double start = time_now_d();
-			fn(ctx, ticks);
-			const double ms = (time_now_d() - start) * 1000.0;
-			{
-				std::lock_guard<std::mutex> guard(g_statLock);
-				g_workMs += ms;
-			}
-			lk.lock();
+		g_workCv.wait(lk, [] { return !g_jobs.empty() || g_quit; });
+		if (g_jobs.empty())
+			break;
+		std::function<void()> job = std::move(g_jobs.front());
+		g_jobs.pop_front();
+		lk.unlock();
+		const double start = time_now_d();
+		job();
+		const double ms = (time_now_d() - start) * 1000.0;
+		{
+			std::lock_guard<std::mutex> guard(g_statLock);
+			g_workMs += ms;
+		}
+		lk.lock();
+		if (g_jobs.empty()) {
 			g_busy.store(false, std::memory_order_release);
 			g_idleCv.notify_all();
-			continue;
 		}
-		break;
 	}
+	lk.unlock();
+	perf::OnGeThreadEnd();
 }
 
-void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
-	std::unique_lock<std::mutex> lk(g_lock);
-	g_idleCv.wait(lk, [] { return !g_busy.load(std::memory_order_acquire); });
+// g_lock held: starts the thread if needed and appends a job.
+static void PushLocked(std::function<void()> &&job) {
 	if (!g_running) {
 		g_quit = false;
 		g_thread = std::thread(&WorkerMain);
 		g_running = true;
 	}
-	g_fn = fn;
-	g_ctx = ctx;
-	g_ticks = ticks;
-	g_pending = true;
+	g_jobs.push_back(std::move(job));
 	g_busy.store(true, std::memory_order_release);
 	g_workCv.notify_one();
-	lk.unlock();
+}
+
+void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
+	{
+		std::lock_guard<std::mutex> lk(g_lock);
+		PushLocked([fn, ctx, ticks]() { fn(ctx, ticks); });
+	}
 	std::lock_guard<std::mutex> guard(g_statLock);
 	g_posts++;
+}
+
+void Queue(std::function<void()> fn) {
+	{
+		std::lock_guard<std::mutex> lk(g_lock);
+		PushLocked(std::move(fn));
+	}
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_queued++;
 }
 
 void WaitIdle() {
@@ -218,11 +229,13 @@ void TakeBarrierStats(const std::function<void(const char *who, unsigned int cal
 		cb(it.first, it.second.calls, it.second.busy, it.second.waitMs);
 }
 
-void TakeWorkStats(unsigned int *posts, double *workMs) {
+void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs) {
 	std::lock_guard<std::mutex> guard(g_statLock);
 	*posts = g_posts;
+	*queued = g_queued;
 	*workMs = g_workMs;
 	g_posts = 0;
+	g_queued = 0;
 	g_workMs = 0.0;
 }
 

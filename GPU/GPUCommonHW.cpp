@@ -788,7 +788,17 @@ void GPUCommonHW::CheckDepthUsage(VirtualFramebuffer *vfb) {
 }
 
 void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) {
-	GeWorker::Barrier("InvalidateCache");  // DavPSP GE thread
+	// DavPSP GE thread: nothing here is read back by the caller, so it runs on the GE thread in order after the
+	// work already posted, without the emulation thread waiting. Same order as with no GE thread: after the lists
+	// enqueued before it, before any later list.
+	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
+		const perf::InvSource src = perf::CurrentInvSource();
+		GeWorker::Queue([this, addr, size, type, src]() {
+			perf::InvSourceScope diagInvSrc(src);
+			InvalidateCache(addr, size, type);
+		});
+		return;
+	}
 	if (size > 0)
 		textureCache_->Invalidate(addr, size, type);
 	else

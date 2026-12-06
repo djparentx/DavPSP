@@ -28,11 +28,14 @@ namespace GeWorker {
 void Configure(bool vulkan);
 // DAVPSP_GE_THREAD=1 and the Vulkan GPU core.
 bool Enabled();
-// Emulation thread, worker idle: runs fn(ctx, ticks) on the worker. Starts the thread on first use.
+// Emulation thread: runs fn(ctx, ticks) on the worker after any queued work. Starts the thread on first use.
 void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks);
+// Emulation thread: runs fn on the worker after everything already posted or queued, without waiting for it.
+// Only for work whose result the emulation thread does not read (any later read goes through a Barrier).
+void Queue(std::function<void()> fn);
 // Waits until the worker is idle.
 void WaitIdle();
-// The worker is running posted work.
+// The worker has posted or queued work not yet finished.
 bool IsBusy();
 // The calling thread is the worker.
 bool OnWorker();
@@ -47,7 +50,7 @@ void Stop();
 
 // Diagnostics, emulation thread: per barrier site calls, calls that found the worker busy, ms waited; then resets.
 void TakeBarrierStats(const std::function<void(const char *who, unsigned int calls, unsigned int busy, double waitMs)> &cb);
-// Diagnostics: posts and ms the worker ran since the last call; then resets.
-void TakeWorkStats(unsigned int *posts, double *workMs);
+// Diagnostics: posts, queued jobs and ms the worker ran since the last call; then resets.
+void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs);
 
 }  // namespace GeWorker

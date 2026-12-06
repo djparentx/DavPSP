@@ -75,6 +75,11 @@ private:
 	InvSource prev_;
 	double start_;
 };
+// The invalidation source open on the calling thread (the GE thread runs queued invalidations under it).
+InvSource CurrentInvSource();
+// GE thread (GPU/GeWorker.h) start and end: adds it to and removes it from the hot PC sampler (DAVPSP_HOTPC=1).
+void OnGeThreadStart();
+void OnGeThreadEnd();
 // A cached texture was marked invalid (counted under the current InvSourceScope).
 void OnTexInvalidated();
 // A cached texture's content changed (hash mismatch) and it is reloaded.
