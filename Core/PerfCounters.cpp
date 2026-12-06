@@ -300,11 +300,12 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
+			fprintf(detailLog, "# swxf: software-transform draws per second by reason (first that holds): config = hardware transform off, through = through mode, rect = rectangles, points, lines = lines/line strip, flat = flat shading without provoking-vertex support; d = draws/s, v = vertices/s.\n");
 			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
 			fprintf(detailLog, "# getsim: GE thread estimate. syncs/s and waits/s in the count columns; real = host time of the interval, cpu = time not processing display lists, ge = display list processing, wait = time the CPU would wait in sceGeDrawSync/ListSync if the GE ran on its own core, sim = max(cpu + wait, ge), speedup = real / sim, backlog = GE work still queued at the end. Upper estimate: other GE dependencies are not modeled.\n");
 			fprintf(detailLog, "# gestat: skip = texture hashes skipped (already hashed this frame, not invalidated); verify/miss = skipped hashes checked with a real hash / of those, data had changed (count per second); clut = CLUT re-hashes, clutsame = identical to the previous CLUT.\n");
 			fprintf(detailLog, "# hotge: native code where the GE thread spends its CPU time (DAVPSP_GE_THREAD=1 and DAVPSP_HOTPC=1), same columns as hotnat; anon = generated code with no module (vertex decoder JIT). '=' line: samples in the second, 1 per ms of GE thread CPU time.\n");
-			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, then for the davpsp binary @function start offset + function name (from the binary's own symbol table), for other modules module + 64-byte block offset from the module's load address (bases on '# hotnat module' lines).\n");
+			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, then for the davpsp binary @function start offset + function name (from the binary's own symbol table), for other modules @symbol offset from the module base + module:nearest exported symbol (a non-exported function shows as the export before it); libc memory/string functions as libc.so.6:name* = nearest start of the implementation libc chose for this CPU, within 0x800 bytes, or module + 64-byte block offset when there is none (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
@@ -495,6 +496,78 @@ static void LoadNatSyms() {
 	std::sort(natSyms.begin(), natSyms.end(), [](const NatSym &a, const NatSym &b) { return a.start < b.start; });
 }
 
+// libc IFUNC implementations (memcpy, memset, strlen, ...) are local symbols in a stripped libc, so dladdr has no
+// name for them. dlsym on the IFUNC name returns the implementation chosen for this CPU. A libc sample with no
+// dladdr name gets the nearest implementation start at or below it, within IFUNC_REACH bytes, shown with "*".
+struct IfuncImpl {
+	uintptr_t start;
+	std::string name;
+};
+static std::vector<IfuncImpl> ifuncImpls;
+static uintptr_t ifuncLibcBase;
+static bool ifuncLoaded;
+static const uintptr_t IFUNC_REACH = 0x800;
+
+static void LoadIfuncImpls() {
+	if (ifuncLoaded)
+		return;
+	ifuncLoaded = true;
+	void *h = dlopen("libc.so.6", RTLD_NOW | RTLD_NOLOAD);
+	if (!h)
+		return;
+	static const char *const names[] = {
+		"memcpy", "memmove", "memset", "memchr", "memrchr", "memcmp", "rawmemchr", "strlen", "strnlen",
+		"strchr", "strchrnul", "strrchr", "strcpy", "stpcpy", "strcmp", "strncmp",
+	};
+	for (const char *n : names) {
+		void *p = dlsym(h, n);
+		Dl_info info{};
+		if (!p || dladdr(p, &info) == 0 || !info.dli_fbase)
+			continue;
+		ifuncLibcBase = (uintptr_t)info.dli_fbase;
+		bool merged = false;
+		for (IfuncImpl &impl : ifuncImpls) {
+			if (impl.start == (uintptr_t)p) {
+				impl.name += "/";
+				impl.name += n;
+				merged = true;
+				break;
+			}
+		}
+		if (!merged)
+			ifuncImpls.push_back({(uintptr_t)p, n});
+	}
+	dlclose(h);
+	std::sort(ifuncImpls.begin(), ifuncImpls.end(), [](const IfuncImpl &a, const IfuncImpl &b) { return a.start < b.start; });
+}
+
+// Samples in other modules (libc and other libraries): the nearest exported symbol at or below the address, as
+// "module:symbol", start = symbol offset from the module base. A non-exported function shows as the export before it.
+// libc IFUNC implementations show as "libc.so.6:memcpy*" (see LoadIfuncImpls).
+static bool DynSymName(const Dl_info &info, uintptr_t pc, std::string *name, uintptr_t *start) {
+	if (!info.dli_fname)
+		return false;
+	const char *slash = strrchr(info.dli_fname, '/');
+	const std::string module = slash ? slash + 1 : info.dli_fname;
+	if (info.dli_sname && info.dli_saddr) {
+		*name = module + ":" + info.dli_sname;
+		*start = (uintptr_t)info.dli_saddr - (uintptr_t)info.dli_fbase;
+		return true;
+	}
+	LoadIfuncImpls();
+	if (ifuncImpls.empty() || (uintptr_t)info.dli_fbase != ifuncLibcBase)
+		return false;
+	auto it = std::upper_bound(ifuncImpls.begin(), ifuncImpls.end(), pc, [](uintptr_t v, const IfuncImpl &impl) { return v < impl.start; });
+	if (it == ifuncImpls.begin())
+		return false;
+	--it;
+	if (pc - it->start >= IFUNC_REACH)
+		return false;
+	*name = module + ":" + it->name + "*";
+	*start = it->start - ifuncLibcBase;
+	return true;
+}
+
 // Function containing a host address in the davpsp binary. Returns nullptr when not found.
 static const char *NatSymLookup(uintptr_t pc, uintptr_t *start) {
 	LoadNatSyms();
@@ -560,8 +633,11 @@ static void WriteHotPc(FILE *f, double t) {
 			uintptr_t symStart = 0;
 			LoadNatSyms();
 			const char *symName = (info.dli_fname && (uintptr_t)info.dli_fbase == natExeBase) ? NatSymLookup(it.first.first, &symStart) : nullptr;
+			std::string dynName;
 			if (symName)
 				byNative[std::make_tuple(it.first.second, std::string(symName), symStart, true)] += it.second;
+			else if (DynSymName(info, it.first.first, &dynName, &symStart))
+				byNative[std::make_tuple(it.first.second, dynName, symStart, true)] += it.second;
 			else
 				byNative[std::make_tuple(it.first.second, module, offset & ~(uintptr_t)0x3F, false)] += it.second;
 			continue;
@@ -654,8 +730,11 @@ static void WriteHotGe(FILE *f, double t) {
 			module = slash ? slash + 1 : info.dli_fname;
 			offset = (it.first.first - (uintptr_t)info.dli_fbase) & ~(uintptr_t)0x3F;
 		}
+		std::string dynName;
 		if (symName)
 			byFunc[std::make_tuple(it.first.second, std::string(symName), symStart, true)] += it.second;
+		else if (DynSymName(info, it.first.first, &dynName, &symStart))
+			byFunc[std::make_tuple(it.first.second, dynName, symStart, true)] += it.second;
 		else
 			byFunc[std::make_tuple(it.first.second, module, offset, false)] += it.second;
 	}
@@ -683,6 +762,8 @@ int geCurrentCmd = -1;
 static unsigned int flushByCmd[257];  // [256] = flush outside the GE command loop
 static unsigned int primTypes[8];
 static unsigned int softDraws, softLines, softLight;
+static unsigned int swxfDraws[SWXF_COUNT];
+static unsigned long long swxfVerts[SWXF_COUNT];
 static unsigned int texHashCalls, texHashSame;
 static unsigned int texHashSkips, texHashVerifies, texHashMisses;
 static unsigned int clutUpdates, clutSame;
@@ -722,6 +803,13 @@ void OnSoftDraw(int prim, bool lighting) {
 		softLines++;
 	if (lighting)
 		softLight++;
+}
+
+void OnSoftXform(int reason, int verts) {
+	if (reason < 0 || reason >= SWXF_COUNT)
+		return;
+	swxfDraws[reason]++;
+	swxfVerts[reason] += verts > 0 ? verts : 0;
 }
 
 void OnPrimType(int prim) {
@@ -872,6 +960,11 @@ static void WriteGeStats(FILE *f, double t, double s) {
 		decTotal / s, decTotal ? decodeVerts[0] * 100.0 / decTotal : 0.0, decTotal ? decodeVerts[1] * 100.0 / decTotal : 0.0,
 		decTotal ? decodeVerts[2] * 100.0 / decTotal : 0.0,
 		texHashSkips / s, texHashVerifies, texHashMisses, clutUpdates / s, clutUpdates ? clutSame * 100.0 / clutUpdates : 0.0);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  config d=%.0f v=%.0f  through d=%.0f v=%.0f  rect d=%.0f v=%.0f  points d=%.0f v=%.0f  lines d=%.0f v=%.0f  flat d=%.0f v=%.0f\n",
+		t, "swxf", "-", softDraws / s, "-", "-",
+		swxfDraws[SWXF_CONFIG] / s, swxfVerts[SWXF_CONFIG] / s, swxfDraws[SWXF_THROUGH] / s, swxfVerts[SWXF_THROUGH] / s,
+		swxfDraws[SWXF_RECT] / s, swxfVerts[SWXF_RECT] / s, swxfDraws[SWXF_POINTS] / s, swxfVerts[SWXF_POINTS] / s,
+		swxfDraws[SWXF_LINES] / s, swxfVerts[SWXF_LINES] / s, swxfDraws[SWXF_FLAT] / s, swxfVerts[SWXF_FLAT] / s);
 	// CLUT data for batching draws across palette changes.
 	unsigned int clutBindTotal = clutTexBinds[0] + clutTexBinds[1] + clutTexBinds[2] + clutTexBinds[3];
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  distinct=%u pal565=%u pal5551=%u pal4444=%u pal8888=%u avgbytes=%.0f binds=%.0f/s clut4=%u clut8=%u clut16=%u clut32=%u\n",
@@ -920,6 +1013,10 @@ static void WriteGeStats(FILE *f, double t, double s) {
 	texHashBytes = 0;
 	bboxTests = bboxCulled = 0;
 	softDraws = softLines = softLight = 0;
+	for (int i = 0; i < SWXF_COUNT; i++) {
+		swxfDraws[i] = 0;
+		swxfVerts[i] = 0;
+	}
 	decodeVerts[0] = decodeVerts[1] = decodeVerts[2] = 0;
 }
 

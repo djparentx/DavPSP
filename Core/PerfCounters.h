@@ -107,6 +107,9 @@ inline void SetGeCmd(int cmd) { geCurrentCmd = cmd; }
 void OnDrawFlush();
 // The flushed draw used software transform; prim type and whether lighting was on.
 void OnSoftDraw(int prim, bool lighting);
+// Why a software-transform draw could not use hardware transform (first reason that holds), with its vertex count.
+enum SoftXformReason { SWXF_CONFIG = 0, SWXF_THROUGH, SWXF_RECT, SWXF_POINTS, SWXF_LINES, SWXF_FLAT, SWXF_COUNT };
+void OnSoftXform(int reason, int verts);
 // Prim type of a submitted prim (after KEEP_PREVIOUS is resolved).
 void OnPrimType(int prim);
 // A texture hash over sizeBytes of RAM (format, width, height of the texture).

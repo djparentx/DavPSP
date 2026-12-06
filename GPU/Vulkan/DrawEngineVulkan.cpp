@@ -405,6 +405,22 @@ void DrawEngineVulkan::Flush() {
 
 		DecodeVerts(swDec, decoded_);
 		int vertexCount = DecodeInds();
+		{  // TEMPORARY diagnostics: why software transform.
+			int swxfReason;
+			if (!useHWTransform_)
+				swxfReason = perf::SWXF_CONFIG;
+			else if (gstate.isModeThrough())
+				swxfReason = perf::SWXF_THROUGH;
+			else if (prim == GE_PRIM_RECTANGLES)
+				swxfReason = perf::SWXF_RECT;
+			else if (prim == GE_PRIM_POINTS)
+				swxfReason = perf::SWXF_POINTS;
+			else if (prim <= GE_PRIM_LINE_STRIP)
+				swxfReason = perf::SWXF_LINES;
+			else
+				swxfReason = perf::SWXF_FLAT;
+			perf::OnSoftXform(swxfReason, vertexCount);
+		}
 
 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 		if (gstate.isModeThrough()) {
