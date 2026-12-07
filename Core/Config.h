@@ -395,6 +395,7 @@ public:
 	int iSDLAudioBufferSize;
 	int iAudioBufferSize;
 	bool bFillAudioGaps;
+	bool bAudioStretch;  // DavPSP: time-stretch audio (SoundTouch) when emulation runs below full speed, instead of gaps.
 	int iAudioPlaybackMode;
 
 	// Legacy volume settings, 0-10. These get auto-upgraded and should not be used.

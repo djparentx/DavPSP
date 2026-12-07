@@ -70,6 +70,28 @@ inline void OnFbBind(bool sameFb, int commandsScanned) {
 	}
 }
 
+// Audio time-stretch (audio thread): SoundTouch time, calls, tempo (x1000, summed and minimum), frames in/out, frames padded.
+inline std::atomic<uint64_t> g_stretchNs{ 0 };
+inline std::atomic<uint32_t> g_stretchCalls{ 0 };
+inline std::atomic<uint64_t> g_stretchTempoSum{ 0 };
+inline std::atomic<uint32_t> g_stretchTempoMin{ 100000 };
+inline std::atomic<uint64_t> g_stretchFramesIn{ 0 };
+inline std::atomic<uint64_t> g_stretchFramesOut{ 0 };
+inline std::atomic<uint64_t> g_stretchFramesPadded{ 0 };
+
+inline void OnStretchMix(uint64_t ns, float tempo, uint32_t framesIn, uint32_t framesOut, uint32_t framesPadded) {
+	g_stretchNs.fetch_add(ns, std::memory_order_relaxed);
+	g_stretchCalls.fetch_add(1, std::memory_order_relaxed);
+	const uint32_t t = (uint32_t)(tempo * 1000.0f + 0.5f);
+	g_stretchTempoSum.fetch_add(t, std::memory_order_relaxed);
+	uint32_t cur = g_stretchTempoMin.load(std::memory_order_relaxed);
+	while (t < cur && !g_stretchTempoMin.compare_exchange_weak(cur, t, std::memory_order_relaxed)) {
+	}
+	g_stretchFramesIn.fetch_add(framesIn, std::memory_order_relaxed);
+	g_stretchFramesOut.fetch_add(framesOut, std::memory_order_relaxed);
+	g_stretchFramesPadded.fetch_add(framesPadded, std::memory_order_relaxed);
+}
+
 inline void AddSyncWait(double seconds) {
 	g_syncWaitNs.fetch_add(SecondsToNs(seconds), std::memory_order_relaxed);
 }

@@ -49,6 +49,7 @@
 #include "Core/HW/StereoResampler.h"
 #include "Core/Util/AudioFormat.h"  // for clamp_u16
 #include "Core/System.h"
+#include "SoundTouch.h"
 
 StereoResampler::StereoResampler() noexcept
 		: maxBufsize_(MAX_BUFSIZE_DEFAULT)
@@ -71,6 +72,8 @@ StereoResampler::StereoResampler() noexcept
 }
 
 StereoResampler::~StereoResampler() {
+	delete stretch_;
+	stretch_ = nullptr;
 	delete[] buffer_;
 	buffer_ = nullptr;
 }
@@ -148,6 +151,96 @@ inline void ClampBufferToS16WithVolume(s16 *out, const s32 *in, size_t size, int
 
 void StereoResampler::Clear() {
 	memset(buffer_, 0, maxBufsize_ * 2 * sizeof(int16_t));
+	// SoundTouch is only touched on the audio thread: ask it to clear on its next mix.
+	stretchClearPending_.store(true);
+}
+
+// Time-stretch tuning. Tempo = ring buffer fill / stretch target, clamped and smoothed per mix call: emulation below
+// full speed drains the buffer and the tempo settles at the emulation speed.
+#define STRETCH_MIN_TEMPO   0.25f
+#define STRETCH_MAX_TEMPO   1.10f
+#define STRETCH_SMOOTH      0.10f
+#define STRETCH_TARGET_MULT 1.5f    // stretch target = TARGET_BUFSIZE * this (SoundTouch works in whole sequences)
+#define STRETCH_SEQUENCE_MS 30
+#define STRETCH_CHUNK       256    // frames moved from the ring buffer into SoundTouch at a time
+
+void StereoResampler::MixStretched(s16 *samples, unsigned int numSamples, int sampleRate) {
+	const double start = time_now_d();
+	if (!stretch_) {
+		stretch_ = new soundtouch::SoundTouch();
+		stretch_->setChannels(2);
+		stretch_->setSampleRate(inputSampleRateHz_);
+		stretch_->setSetting(SETTING_USE_QUICKSEEK, 1);
+		stretch_->setSetting(SETTING_USE_AA_FILTER, 0);
+		stretch_->setSetting(SETTING_SEQUENCE_MS, STRETCH_SEQUENCE_MS);
+		stretch_->setSetting(SETTING_SEEKWINDOW_MS, 15);
+		stretch_->setSetting(SETTING_OVERLAP_MS, 8);
+		stretchOutRate_ = 0;
+	}
+	if (stretchClearPending_.exchange(false)) {
+		stretch_->clear();
+		stretchTempo_ = 1.0f;
+	}
+	if (sampleRate != stretchOutRate_) {
+		// Converts the PSP rate to the device rate (pitch kept: content rate / device rate).
+		stretch_->setRate((double)inputSampleRateHz_ / (double)sampleRate);
+		stretchOutRate_ = sampleRate;
+	}
+
+	const int INDEX_MASK = (maxBufsize_ * 2 - 1);
+	u32 indexR = indexR_.load();
+	const u32 indexW = indexW_.load();
+	int avail = (int)(((indexW - indexR) & INDEX_MASK) / 2);
+	lastBufSize_ = avail;
+
+	// Buffer above its target -> faster, below -> slower (stretched).
+	float wanted = (float)avail / ((float)targetBufsize_ * STRETCH_TARGET_MULT);
+	if (wanted < STRETCH_MIN_TEMPO) wanted = STRETCH_MIN_TEMPO;
+	if (wanted > STRETCH_MAX_TEMPO) wanted = STRETCH_MAX_TEMPO;
+	stretchTempo_ += (wanted - stretchTempo_) * STRETCH_SMOOTH;
+	stretch_->setTempo(stretchTempo_);
+
+	// Feed only as much input as this call needs, so the ring buffer level keeps measuring the speed difference.
+	uint32_t framesIn = 0;
+	while (stretch_->numSamples() < numSamples && avail > 0) {
+		const int n = std::min(avail, STRETCH_CHUNK);
+		for (int i = 0; i < n * 2; i++)
+			stretchIn_[i] = (float)buffer_[(indexR + i) & INDEX_MASK] * (1.0f / 32768.0f);
+		indexR += n * 2;
+		avail -= n;
+		framesIn += n;
+		stretch_->putSamples(stretchIn_, n);
+	}
+	indexR_.store(indexR);
+
+	unsigned int done = 0;
+	while (done < numSamples) {
+		const unsigned int want = std::min(numSamples - done, 1024U);
+		const unsigned int got = stretch_->receiveSamples(stretchOut_, want);
+		if (got == 0)
+			break;
+		for (unsigned int i = 0; i < got * 2; i++) {
+			float v = stretchOut_[i] * 32768.0f;
+			if (v > 32767.0f) v = 32767.0f;
+			if (v < -32767.0f) v = -32767.0f;
+			samples[done * 2 + i] = (s16)v;
+		}
+		done += got;
+	}
+	outputSampleCount_ += done;
+
+	const uint32_t padded = numSamples - done;
+	if (padded > 0) {
+		underrunCount_++;
+		perf::g_audioUnderruns.fetch_add(1, std::memory_order_relaxed);
+		const s16 l = done > 0 ? samples[done * 2 - 2] : 0;
+		const s16 r = done > 0 ? samples[done * 2 - 1] : 0;
+		for (unsigned int i = done; i < numSamples; i++) {
+			samples[i * 2] = l;
+			samples[i * 2 + 1] = r;
+		}
+	}
+	perf::OnStretchMix((uint64_t)((time_now_d() - start) * 1e9), stretchTempo_, framesIn, done, padded);
 }
 
 inline int16_t MixSingleSample(int16_t s1, int16_t s2, uint16_t frac) {
@@ -166,6 +259,11 @@ void StereoResampler::Mix(s16 *samples, unsigned int numSamples, bool consider_f
 		return;
 
 	if (!buffer_) {
+		return;
+	}
+
+	if (g_Config.bAudioStretch) {
+		MixStretched(samples, numSamples, sample_rate);
 		return;
 	}
 

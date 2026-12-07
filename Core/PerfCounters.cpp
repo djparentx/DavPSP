@@ -302,6 +302,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16) and calls from threads with no free slot.\n");
+			fprintf(detailLog, "# astr: audio time-stretch (AudioStretch=True): count = mix calls/s, ms = SoundTouch time per second on the audio thread, tempo avg/min (1.000 = full speed, lower = stretched), PSP frames in/s, device frames out/s, frames padded/s (gaps left after stretching).\n");
 			fprintf(detailLog, "# lrnat/lrge: samples in libc on the emulation/GE thread by (libc function <- caller from the link register), %% of the thread's samples; the caller is exact for leaf functions such as memcpy.\n");
 			fprintf(detailLog, "# swxf: software-transform draws per second by reason (first that holds): config = hardware transform off, through = through mode, rect = rectangles, points, lines = lines/line strip, flat = flat shading without provoking-vertex support; d = draws/s, v = vertices/s.\n");
 			fprintf(detailLog, "# clutst: CLUT re-hashes per second, distinct palettes, palette formats (counts), average bytes hashed, CLUT texture binds per second and by format (counts). vfmt: vertex formats by vertices decoded (verts/s, calls/s, %% of decoded), GE vertex type, PSP vertex bytes, decoder path.\n");
@@ -1057,6 +1058,18 @@ static void WriteGeStats(FILE *f, double t, double s) {
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  same=%.0f/s newstep=%.0f/s scanned=%.0f/s scanned/same=%.1f\n",
 		t, "fbbind", "-", (fbSame + fbNew) / s, "-", "-", fbSame / s, fbNew / s, fbScanned / s,
 		fbSame ? (double)fbScanned / fbSame : 0.0);
+	{
+		const uint64_t stNs = g_stretchNs.exchange(0, std::memory_order_relaxed);
+		const uint32_t stCalls = g_stretchCalls.exchange(0, std::memory_order_relaxed);
+		const uint64_t stTempo = g_stretchTempoSum.exchange(0, std::memory_order_relaxed);
+		const uint32_t stMin = g_stretchTempoMin.exchange(100000, std::memory_order_relaxed);
+		const uint64_t stIn = g_stretchFramesIn.exchange(0, std::memory_order_relaxed);
+		const uint64_t stOut = g_stretchFramesOut.exchange(0, std::memory_order_relaxed);
+		const uint64_t stPad = g_stretchFramesPadded.exchange(0, std::memory_order_relaxed);
+		fprintf(f, "%7.1f %-6s %4s %9u %9s %6s  ms=%.2f tempo_avg=%.3f tempo_min=%.3f in=%.0f/s out=%.0f/s padded=%.0f/s\n",
+			t, "astr", "-", stCalls, "-", "-", stNs / 1e6 / s, stCalls ? stTempo / 1000.0 / stCalls : 0.0,
+			stCalls ? stMin / 1000.0 : 0.0, stIn / s, stOut / s, stPad / s);
+	}
 	int profThreads = 0;
 	unsigned int profOverflows = 0;
 	Profiler_GetThreadStats(&profThreads, &profOverflows);
@@ -1423,13 +1436,13 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
 			g_Config.iInflightFrames, (int)hotPcEnabled,
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
-			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0);
+			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}

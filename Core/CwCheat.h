@@ -54,6 +54,8 @@ public:
 	std::vector<CheatFileInfo> FileInfo() const;
 	void ParseCheats();
 	void CreateCheatFile();
+	// Copies this game's cheats from cheat.db into its ini when the ini has none yet. Returns the cheat lines copied.
+	int ImportFromDatabaseIfNone();
 	const Path &CheatFilename() const {
 		return filename_;
 	}

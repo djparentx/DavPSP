@@ -2592,6 +2592,7 @@ if(ANDROID)
 endif()
 
 list(APPEND CoreExtraLibs armips)
+list(APPEND CoreExtraLibs soundtouch)
 
 # needed for VK_USE_PLATFORM_XCB_KHR only
 #if(VULKAN AND NOT WIN32)
