@@ -702,6 +702,26 @@ u32 GPUCommon::DequeueList(int listid) {
 }
 
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
+	// DavPSP GE thread: no barrier. The new stall address is set on the GE thread, which then continues the list,
+	// so the emulation thread does not wait for the list to reach the old stall (Crisis Core: ~8300 calls/s, ~540 ms/s
+	// of waiting). Same conditions as ProcessDLQueue posting to the GE thread. The list state is checked on the GE
+	// thread, so a list that already completed there returns 0 here instead of SCE_KERNEL_ERROR_ALREADY.
+	if (GeWorker::Enabled() && !GeWorker::OnWorker() && !resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
+		*runList = false;
+		if (listid < 0 || listid >= DisplayListMaxCount)
+			return SCE_KERNEL_ERROR_INVALID_ID;
+		const u32 stall = newstall & 0x0FFFFFFF;
+		const u64 ticks = CoreTiming::GetTicks();
+		GeWorker::Queue([this, listid, stall, ticks]() {
+			DisplayList &dl = dls[listid];
+			if (dl.state == PSP_GE_DL_STATE_NONE || dl.state == PSP_GE_DL_STATE_COMPLETED)
+				return;
+			dl.stall = stall;
+			ProcessDLQueueImpl(ticks);
+		});
+		return 0;
+	}
+
 	GeWorker::Barrier("UpdateStall");  // DavPSP GE thread
 	*runList = false;
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)

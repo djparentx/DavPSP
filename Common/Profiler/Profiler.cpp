@@ -5,6 +5,9 @@
 #include <cstring>
 #include <cstdlib>
 #include <atomic>
+#if defined(__linux__)
+#include <pthread.h>
+#endif
 
 #include "ppsspp_config.h"
 
@@ -76,8 +79,12 @@ static std::mutex categoriesLock;
 static int threadIdAfterLast = 0;
 static std::mutex threadsLock;
 static CategoryFrame *history;
-// DavPSP diagnostics: calls from threads that found no free slot (they share the last one, and get no category in samples).
+// DavPSP diagnostics: threads that found no free slot. They are not profiled (enter returns -1 at once, no lock).
 static std::atomic<unsigned int> profilerThreadOverflows{ 0 };
+// DavPSP diagnostics: name of the thread holding each slot, for the profth log line.
+static char profilerThreadNames[MAX_THREADS][16];
+// DavPSP: the last slot is kept for the GE thread (Profiler_ClaimReservedSlot); set once it has been claimed.
+static bool profilerReservedClaimed;
 // DavPSP diagnostics: DAVPSP_DIAGOFF=1 turns the profiler off (enter returns -1 at once), to measure speed without it.
 static bool profilerOff;
 
@@ -103,10 +110,27 @@ void internal_profiler_init() {
 }
 
 void Profiler_GetThreadStats(int *used, unsigned int *overflows) {
-	*used = threadIdAfterLast;
+	*used = threadIdAfterLast + (profilerReservedClaimed ? 1 : 0);
 	*overflows = profilerThreadOverflows.load(std::memory_order_relaxed);
 }
 
+// DavPSP: names the slot after the calling thread. threadsLock held.
+static void StoreThreadName(int thread_id) {
+	char *name = profilerThreadNames[thread_id];
+	name[0] = '\0';
+#if defined(__linux__)
+	pthread_getname_np(pthread_self(), name, sizeof(profilerThreadNames[0]));
+#endif
+	if (!name[0])
+		strcpy(name, "?");
+	for (char *c = name; *c; c++) {
+		if (*c == ' ')
+			*c = '_';
+	}
+}
+
+// Returns the calling thread's slot, or -2 when it has none. DavPSP: a thread that finds no free slot is marked once
+// and is then not profiled; it no longer takes the lock on every call or writes into another thread's slot.
 static int internal_profiler_find_thread() {
 	int thread_id = profilerThreadId;
 	if (thread_id != -1) {
@@ -114,15 +138,39 @@ static int internal_profiler_find_thread() {
 	}
 
 	std::lock_guard<std::mutex> guard(threadsLock);
-	if (threadIdAfterLast < MAX_THREADS) {
+	if (threadIdAfterLast < MAX_THREADS - 1) {
 		thread_id = threadIdAfterLast++;
 		profilerThreadId = thread_id;
+		StoreThreadName(thread_id);
 		return thread_id;
 	}
 
-	// Just keep reusing the last one.
+	profilerThreadId = -2;
 	profilerThreadOverflows++;  // DavPSP diagnostics
-	return threadIdAfterLast - 1;
+	return -2;
+}
+
+void Profiler_ClaimReservedSlot() {
+#if MAX_THREADS > 1
+	if (profilerOff || profilerThreadId != -1)
+		return;
+	std::lock_guard<std::mutex> guard(threadsLock);
+	const int thread_id = MAX_THREADS - 1;
+	profiler.depth[thread_id] = 0;
+	for (int j = 0; j < MAX_DEPTH; j++)
+		profiler.parentCategory[thread_id][j] = -1;
+	for (int c = 0; c < MAX_CATEGORIES; c++)
+		profiler.eventStart[thread_id][c] = 0.0;
+	profilerThreadId = thread_id;
+	StoreThreadName(thread_id);
+	profilerReservedClaimed = true;
+#endif
+}
+
+const char *Profiler_GetThreadName(int thread_id) {
+	if (thread_id < 0 || thread_id >= MAX_THREADS)
+		return "";
+	return profilerThreadNames[thread_id];
 }
 
 int Profiler_GetCurrentCategory() {
@@ -183,6 +231,10 @@ int internal_profiler_enter_cat(int category, int *out_thread_id) {
 		return -1;
 	}
 	int thread_id = internal_profiler_find_thread();
+	if (thread_id < 0) {
+		*out_thread_id = 0;
+		return -1;
+	}
 	if (category == -1 || !history) {
 		return category;
 	}
@@ -239,7 +291,8 @@ void internal_profiler_leave(int thread_id, int category) {
 
 void internal_profiler_end_frame() {
 	int thread_id = internal_profiler_find_thread();
-	_assert_msg_(profiler.depth[thread_id] == 0, "Can't be inside a profiler scope at end of frame!");
+	if (thread_id >= 0)
+		_assert_msg_(profiler.depth[thread_id] == 0, "Can't be inside a profiler scope at end of frame!");
 	profiler.curFrameStart = profiler_now();
 	profiler.historyPos++;
 	profiler.historyPos &= (HISTORY_SIZE - 1);
@@ -263,7 +316,7 @@ int Profiler_GetNumCategories() {
 }
 
 int Profiler_GetNumThreads() {
-	return threadIdAfterLast;
+	return profilerReservedClaimed ? MAX_THREADS : threadIdAfterLast;
 }
 
 void Profiler_GetSlowestThreads(int *data, int count) {

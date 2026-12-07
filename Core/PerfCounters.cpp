@@ -301,7 +301,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
-			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16) and calls from threads with no free slot.\n");
+			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16, the last one kept for the GE thread), threads that found no free slot (not profiled), then slot=thread name.\n");
 			fprintf(detailLog, "# astr: audio time-stretch (AudioStretch=True): count = mix calls/s, ms = SoundTouch time per second on the audio thread, tempo avg/min (1.000 = full speed, lower = stretched), PSP frames in/s, device frames out/s, frames padded/s (gaps left after stretching).\n");
 			fprintf(detailLog, "# lrnat/lrge: samples in libc on the emulation/GE thread by (libc function <- caller from the link register), %% of the thread's samples; the caller is exact for leaf functions such as memcpy.\n");
 			fprintf(detailLog, "# swxf: software-transform draws per second by reason (first that holds): config = hardware transform off, through = through mode, rect = rectangles, points, lines = lines/line strip, flat = flat shading without provoking-vertex support; d = draws/s, v = vertices/s.\n");
@@ -401,6 +401,9 @@ static void StartGeTimerLocked() {
 
 void OnGeThreadStart() {
 	t_hotIsGe = true;
+#ifdef USE_PROFILER
+	Profiler_ClaimReservedSlot();
+#endif
 #ifdef DAVPSP_HOTPC_SUPPORTED
 	std::lock_guard<std::mutex> guard(hotGeLock);
 	geThreadLive = true;
@@ -1073,8 +1076,13 @@ static void WriteGeStats(FILE *f, double t, double s) {
 	int profThreads = 0;
 	unsigned int profOverflows = 0;
 	Profiler_GetThreadStats(&profThreads, &profOverflows);
-	fprintf(f, "%7.1f %-6s %4s %9d %9s %6s  overflow=%u (calls since start from threads with no free profiler slot)\n",
-		t, "profth", "-", profThreads, "-", "-", profOverflows);
+	fprintf(f, "%7.1f %-6s %4s %9d %9s %6s  overflow=%u", t, "profth", "-", profThreads, "-", "-", profOverflows);
+	for (int slot = 0; slot < 16; slot++) {
+		const char *name = Profiler_GetThreadName(slot);
+		if (name[0])
+			fprintf(f, " %d=%s", slot, name);
+	}
+	fprintf(f, "\n");
 	// CLUT data for batching draws across palette changes.
 	unsigned int clutBindTotal = clutTexBinds[0] + clutTexBinds[1] + clutTexBinds[2] + clutTexBinds[3];
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  distinct=%u pal565=%u pal5551=%u pal4444=%u pal8888=%u avgbytes=%.0f binds=%.0f/s clut4=%u clut8=%u clut16=%u clut32=%u\n",

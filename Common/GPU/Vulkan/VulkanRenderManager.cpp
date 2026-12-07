@@ -1036,17 +1036,22 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 		// However, if we do need a clear and there are no commands in the previous pass,
 		// we want the queuerunner to have the opportunity to merge, so we'll go ahead and make a new renderpass.
 		if (clearMask == 0 || !steps_.back()->commands.empty()) {
-			perf::OnFbBind(true, (int)steps_.back()->commands.size());  // TEMPORARY diagnostics
 			curRenderStep_ = steps_.back();
 			curStepHasViewport_ = false;
 			curStepHasScissor_ = false;
+			// DavPSP: stop once both are found (MC3 rebinds the same framebuffer ~2300 times/s, ~600 commands per scan).
+			int scanned = 0;
 			for (const auto &c : steps_.back()->commands) {
+				scanned++;
 				if (c.cmd == VKRRenderCommand::VIEWPORT) {
 					curStepHasViewport_ = true;
 				} else if (c.cmd == VKRRenderCommand::SCISSOR) {
 					curStepHasScissor_ = true;
 				}
+				if (curStepHasViewport_ && curStepHasScissor_)
+					break;
 			}
+			perf::OnFbBind(true, scanned);  // TEMPORARY diagnostics
 			if (clearMask != 0) {
 				VkRenderData data{ VKRRenderCommand::CLEAR };
 				data.clear.clearColor = clearColor;
