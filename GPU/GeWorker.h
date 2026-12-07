@@ -53,4 +53,15 @@ void TakeBarrierStats(const std::function<void(const char *who, unsigned int cal
 // Diagnostics: posts, queued jobs and ms the worker ran since the last call; then resets.
 void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs);
 
+// DAVPSP_STALLASYNC (read once in Configure): 0 = sceGeListUpdateStallAddr waits for the GE thread (default),
+// 1 = it does not wait, 2 = it does not wait but runs the GE interrupts already deferred before returning.
+int StallAsyncMode();
+// The worker has deferred calls (GE interrupts, syncs) not yet run on the emulation thread.
+bool HasDeferred();
+// Diagnostics, emulation thread: one stall update that did not wait; busy = the worker was still running earlier work,
+// pending = deferred calls were waiting at that moment.
+void OnStallAsync(bool busy, bool pending);
+// Diagnostics: stall updates that did not wait, of those busy, of those pending, since the last call; then resets.
+void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pending);
+
 }  // namespace GeWorker

@@ -77,11 +77,42 @@ static std::mutex g_statLock;
 static std::map<const char *, BarrierTally> g_barrierStats;
 static unsigned int g_posts;
 static unsigned int g_queued;
+static int g_stallAsync;
+static unsigned int g_stallCalls, g_stallBusy, g_stallPending;
 static double g_workMs;
 
 void Configure(bool vulkan) {
 	const char *env = getenv("DAVPSP_GE_THREAD");
 	g_enabled = vulkan && env && strcmp(env, "1") == 0;
+	const char *stall = getenv("DAVPSP_STALLASYNC");
+	g_stallAsync = stall ? atoi(stall) : 0;
+	if (g_stallAsync < 0 || g_stallAsync > 2)
+		g_stallAsync = 0;
+}
+
+int StallAsyncMode() {
+	return g_enabled ? g_stallAsync : 0;
+}
+
+bool HasDeferred() {
+	return g_hasDeferred.load(std::memory_order_acquire);
+}
+
+void OnStallAsync(bool busy, bool pending) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_stallCalls++;
+	if (busy)
+		g_stallBusy++;
+	if (pending)
+		g_stallPending++;
+}
+
+void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pending) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*calls = g_stallCalls;
+	*busy = g_stallBusy;
+	*pending = g_stallPending;
+	g_stallCalls = g_stallBusy = g_stallPending = 0;
 }
 
 bool Enabled() {
@@ -702,11 +733,14 @@ u32 GPUCommon::DequeueList(int listid) {
 }
 
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
-	// DavPSP GE thread: no barrier. The new stall address is set on the GE thread, which then continues the list,
-	// so the emulation thread does not wait for the list to reach the old stall (Crisis Core: ~8300 calls/s, ~540 ms/s
-	// of waiting). Same conditions as ProcessDLQueue posting to the GE thread. The list state is checked on the GE
-	// thread, so a list that already completed there returns 0 here instead of SCE_KERNEL_ERROR_ALREADY.
-	if (GeWorker::Enabled() && !GeWorker::OnWorker() && !resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
+	// DavPSP GE thread, DAVPSP_STALLASYNC=1 or 2 only: no barrier. The new stall address is set on the GE thread, which
+	// then continues the list, so the emulation thread does not wait for the list to reach the old stall (Crisis Core:
+	// ~8300 calls/s, ~540 ms/s of waiting). Mode 1 crashed Crisis Core ~6 s in. Mode 2 also runs the GE interrupts the
+	// worker already deferred before returning. Same conditions as ProcessDLQueue posting to the GE thread. The list
+	// state is checked on the GE thread, so a list that already completed there returns 0 instead of
+	// SCE_KERNEL_ERROR_ALREADY.
+	const int stallMode = GeWorker::StallAsyncMode();
+	if (stallMode != 0 && !GeWorker::OnWorker() && !resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
 		*runList = false;
 		if (listid < 0 || listid >= DisplayListMaxCount)
 			return SCE_KERNEL_ERROR_INVALID_ID;
@@ -719,6 +753,10 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 			dl.stall = stall;
 			ProcessDLQueueImpl(ticks);
 		});
+		const bool pending = GeWorker::HasDeferred();
+		GeWorker::OnStallAsync(GeWorker::IsBusy(), pending);  // TEMPORARY diagnostics
+		if (stallMode == 2)
+			GeWorker::DrainDeferred();
 		return 0;
 	}
 
