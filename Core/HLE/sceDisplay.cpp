@@ -582,6 +582,7 @@ void __DisplaySetDisplayLayoutConfig(const DisplayLayoutConfig &config) {
 }
 
 void __DisplayFlip(int cyclesLate) {
+	GeWorker::Barrier("__DisplayFlip");  // DavPSP GE thread
 	if (!gpu) {
 		_dbg_assert_(gpu);
 		// Something has gone wrong.

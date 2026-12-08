@@ -29,6 +29,7 @@
 #include "GPU/GLES/GPU_GLES.h"
 #endif
 #include "GPU/Vulkan/GPU_Vulkan.h"
+#include "GPU/GeWorker.h"
 #include "GPU/Software/SoftGpu.h"
 
 #if PPSSPP_API(D3D11)
@@ -82,6 +83,7 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
 
 	gpu = createdGPU;
 	gpuDebug = createdGPU;
+	GeWorker::Configure(gpuCore == GPUCORE_VULKAN);  // DavPSP GE thread
 
 	return gpu != nullptr;
 }
@@ -91,6 +93,7 @@ bool GPU_Init(GPUCore gpuCore, GraphicsContext *ctx, Draw::DrawContext *draw) {
 #endif
 
 void GPU_Shutdown() {
+	GeWorker::Stop();  // DavPSP GE thread
 	delete gpu;
 	gpu = nullptr;
 	gpuDebug = nullptr;

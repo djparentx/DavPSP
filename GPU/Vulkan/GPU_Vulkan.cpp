@@ -301,6 +301,7 @@ u32 GPU_Vulkan::CheckGPUFeatures() const {
 }
 
 void GPU_Vulkan::BeginHostFrame(const DisplayLayoutConfig &config) {
+	GeWorker::Barrier("BeginHostFrame");  // DavPSP GE thread
 	GPUCommonHW::BeginHostFrame(config);
 
 	drawEngine_.BeginFrame();
@@ -336,6 +337,7 @@ void GPU_Vulkan::BeginHostFrame(const DisplayLayoutConfig &config) {
 }
 
 void GPU_Vulkan::EndHostFrame() {
+	GeWorker::Barrier("EndHostFrame");  // DavPSP GE thread
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
 
 	drawEngine_.EndFrame();
@@ -433,6 +435,7 @@ void GPU_Vulkan::CheckRenderResized(const DisplayLayoutConfig &config) {
 }
 
 void GPU_Vulkan::DeviceLost() {
+	GeWorker::Barrier("DeviceLost");  // DavPSP GE thread
 	// draw_ is normally actually still valid here in Vulkan. But we null it out in GPUCommonHW::DeviceLost so we don't try to use it again.
 	// So, we have to save it here to be able to call ReleaseCompileQueue().
 	Draw::DrawContext *draw = draw_;
@@ -456,6 +459,7 @@ void GPU_Vulkan::DeviceLost() {
 }
 
 void GPU_Vulkan::DeviceRestore(Draw::DrawContext *draw) {
+	GeWorker::Barrier("DeviceRestore");  // DavPSP GE thread
 	GPUCommonHW::DeviceRestore(draw);  // this updates draw_.
 
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
@@ -465,6 +469,7 @@ void GPU_Vulkan::DeviceRestore(Draw::DrawContext *draw) {
 }
 
 void GPU_Vulkan::GetStats(char *buffer, size_t bufsize) {
+	GeWorker::Barrier("GetStats");  // DavPSP GE thread
 	size_t offset = FormatGPUStatsCommon(buffer, bufsize);
 	buffer += offset;
 	bufsize -= offset;

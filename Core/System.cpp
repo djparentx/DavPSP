@@ -800,6 +800,8 @@ void PSP_RunLoopWhileState() {
 
 void PSP_RunLoopFor(int cycles) {
 	Core_RunLoopUntil(CoreTiming::GetTicks() + cycles);
+	// DavPSP GE thread: the host frame (presentation, UI, save states) runs with the GE thread idle.
+	GeWorker::Barrier("RunLoopEnd");
 }
 
 const char *DumpFileTypeToString(DumpFileType type) {

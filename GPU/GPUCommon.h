@@ -12,6 +12,7 @@
 #include "GPU/Debugger/Record.h"
 #include "GPU/Debugger/Breakpoints.h"
 #include "GPU/GPUDefinitions.h"
+#include "GPU/GeWorker.h"
 #include "GPU/Common/GPUDebugInterface.h"
 
 #if defined(__ANDROID__)
@@ -79,6 +80,7 @@ public:
 	void InterruptEnd(int listid);
 	void SyncEnd(GPUSyncType waitType, int listid, bool wokeThreads);
 	void EnableInterrupts(bool enable) {
+		GeWorker::Barrier("EnableInterrupts");  // DavPSP GE thread
 		interruptsEnabled_ = enable;
 	}
 
@@ -94,6 +96,8 @@ public:
 	virtual void PreExecuteOp(u32 op, u32 diff) {}
 
 	DLResult ProcessDLQueue();
+	// DavPSP: the display list processing itself. ProcessDLQueue runs it here, or posts it to the GE thread (GPU/GeWorker.h).
+	DLResult ProcessDLQueueImpl(u64 ticks);
 
 	u32 UpdateStall(int listid, u32 newstall, bool *runList);
 	u32 EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList);
@@ -210,6 +214,7 @@ public:
 	void SetCmdValue(u32 op) override;
 
 	DisplayList* getList(int listid) {
+		GeWorker::Barrier("getList");  // DavPSP GE thread
 		return &dls[listid];
 	}
 
@@ -221,6 +226,7 @@ public:
 	}
 
 	s64 GetListTicks(int listid) const {
+		GeWorker::Barrier("GetListTicks");  // DavPSP GE thread
 		if (listid >= 0 && listid < DisplayListMaxCount) {
 			return dls[listid].waitUntilTicks;
 		}

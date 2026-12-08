@@ -26,6 +26,10 @@
 
 struct AudioDebugStats;
 
+namespace soundtouch {
+class SoundTouch;
+}
+
 class StereoResampler {
 public:
 	StereoResampler() noexcept;
@@ -46,6 +50,14 @@ public:
 
 private:
 	void UpdateBufferSize();
+	// Mix through SoundTouch: tempo follows the buffer level, so audio is stretched (same pitch) when emulation is slow.
+	void MixStretched(s16 *samples, unsigned int numSamples, int sampleRate);
+	soundtouch::SoundTouch *stretch_ = nullptr;
+	float stretchTempo_ = 1.0f;
+	std::atomic<bool> stretchClearPending_{ false };
+	int stretchOutRate_ = 0;
+	float stretchIn_[256 * 2];
+	float stretchOut_[1024 * 2];
 
 	int maxBufsize_;
 	int targetBufsize_;

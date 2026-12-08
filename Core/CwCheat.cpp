@@ -2,6 +2,7 @@
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 #include "Common/Data/Text/I18n.h"
 #include "Common/StringUtils.h"
@@ -263,6 +264,7 @@ static void __CheatStart() {
 	std::string realGameID = g_paramSFO.GetValueString("DISC_ID");
 	if (!realGameID.empty()) {
 		cheatEngine->CreateCheatFile();
+		cheatEngine->ImportFromDatabaseIfNone();
 	}
 
 	cheatEngine->ParseCheats();
@@ -390,6 +392,92 @@ void CWCheatEngine::CreateCheatFile() {
 			g_OSD.Show(OSDType::MESSAGE_ERROR, err->T("Unable to create cheat file, disk may be full"));
 		}
 	}
+}
+
+// Reads one line without its line ending (LF or CRLF). Returns false at end of file.
+static bool ReadLineTrimmed(FILE *f, char *buf, int size) {
+	if (!fgets(buf, size, f))
+		return false;
+	size_t len = strlen(buf);
+	while (len > 0 && (buf[len - 1] == '\n' || buf[len - 1] == '\r'))
+		buf[--len] = '\0';
+	return true;
+}
+
+int CWCheatEngine::ImportFromDatabaseIfNone() {
+	const Path dbPath = GetSysDirectory(DIRECTORY_CHEATS) / "cheat.db";
+	if (gameID_.size() != 9 || !File::Exists(dbPath) || !File::Exists(filename_))
+		return 0;
+
+	// Any cheat already in the game's ini (a line starting with _C): nothing to import.
+	char line[2048];
+	std::string firstLine;
+	FILE *ini = File::OpenCFile(filename_, "rt");
+	if (!ini)
+		return 0;
+	bool first = true;
+	bool hasCheat = false;
+	while (ReadLineTrimmed(ini, line, sizeof(line))) {
+		const char *p = line;
+		if (first) {
+			if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB && (unsigned char)p[2] == 0xBF)
+				p += 3;  // UTF-8 BOM
+			firstLine = p;
+			first = false;
+		}
+		while (*p == ' ' || *p == '\t')
+			p++;
+		if (p[0] == '_' && p[1] == 'C') {
+			hasCheat = true;
+			break;
+		}
+	}
+	fclose(ini);
+	if (hasCheat)
+		return 0;
+
+	// This game's entry in cheat.db: the first "_S XXXX-YYYYY" line that matches, up to the next _S line.
+	const std::string wanted = "_S " + gameID_.substr(0, 4) + "-" + gameID_.substr(4);
+	FILE *db = File::OpenCFile(dbPath, "rt");
+	if (!db)
+		return 0;
+	std::vector<std::string> titles;
+	std::vector<std::string> lines;
+	int cheats = 0;
+	bool inGame = false;
+	while (ReadLineTrimmed(db, line, sizeof(line))) {
+		if (line[0] == '_' && line[1] == 'S') {
+			if (inGame)
+				break;
+			inGame = wanted == line;
+		}
+		if (!inGame)
+			continue;
+		if (line[0] == '_' && (line[1] == 'S' || line[1] == 'G')) {
+			if (titles.size() < 2)
+				titles.push_back(line);
+		} else if ((line[0] == '_' && (line[1] == 'C' || line[1] == 'L')) || line[0] == '/' || line[0] == '#') {
+			lines.push_back(line);
+			if (line[1] == 'C')
+				cheats++;
+		}
+	}
+	fclose(db);
+	if (lines.empty())
+		return 0;
+
+	FILE *append = File::OpenCFile(filename_, "at");
+	if (!append)
+		return 0;
+	if (firstLine.size() < 2 || firstLine[0] != '_' || firstLine[1] != 'S') {
+		for (const std::string &t : titles)
+			fprintf(append, "\n%s", t.c_str());
+	}
+	for (const std::string &l : lines)
+		fprintf(append, "\n%s", l.c_str());
+	fclose(append);
+	NOTICE_LOG(Log::System, "CwCheat: imported %d cheats (%d lines) for %s from %s", cheats, (int)lines.size(), gameID_.c_str(), dbPath.c_str());
+	return cheats;
 }
 
 void CWCheatEngine::ParseCheats() {

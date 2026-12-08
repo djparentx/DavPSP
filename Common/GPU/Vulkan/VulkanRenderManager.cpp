@@ -1037,6 +1037,9 @@ void VulkanRenderManager::BindFramebufferAsRenderTarget(VKRFramebuffer *fb, VKRR
 				} else if (c.cmd == VKRRenderCommand::SCISSOR) {
 					curStepHasScissor_ = true;
 				}
+				// DavPSP: stop once both are found (MC3 rebinds the same framebuffer ~2300 times/s, ~600 commands per scan).
+				if (curStepHasViewport_ && curStepHasScissor_)
+					break;
 			}
 			if (clearMask != 0) {
 				VkRenderData data{ VKRRenderCommand::CLEAR };
