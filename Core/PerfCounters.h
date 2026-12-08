@@ -123,6 +123,21 @@ void OnTexHashVerify(bool changed);
 // The current CLUT was re-hashed (Vulkan UpdateCurrentClut); same = identical content to the previous CLUT.
 // hash = content hash, palFormat = GEPaletteFormat (0 565, 1 5551, 2 4444, 3 8888), bytes = bytes hashed.
 void OnClutUpdate(bool same, uint32_t hash, int palFormat, uint32_t bytes);
+// DAVPSP_CLUTSKIP=1: a LOADCLUT; skipped = same data as the loaded CLUT, so the batched draws were not flushed.
+void OnClutLoad(bool skipped);
+// DAVPSP_HWLINES=1: a hardware-transform line draw with this many vertices (GE thread).
+void OnHwLineDraw(int verts);
+// Vulkan device: wideLines feature available and maximum line width (once, at device init).
+void SetLineCaps(bool wideLines, float maxWidth);
+// One flush whose vertex decode took over 5 ms: total ms, ms for the vertex part, vertices decoded, vertices drawn,
+// GE vertex type, prim (GE thread).
+void OnBigDecode(double ms, double vertMs, int decodedVerts, int drawVerts, uint32_t vtype, int prim);
+// One ApplyTexture over 5 ms: ms, texture size, GE texture format, max mip level (GE thread).
+void OnBigTex(double ms, int w, int h, int format, int maxLevel);
+// sceGeListEnQueue/EnQueueHead list address; sceGeDrawSync (drawSync) / sceGeListSync start (wait = mode 0) and end.
+void OnGeEnqueue(uint32_t listAddr);
+void OnGeSyncBegin(bool drawSync, bool wait);
+void OnGeSyncEnd();
 // SetTexture with an indexed (CLUT) texture format: 4 = CLUT4, 5 = CLUT8, 6 = CLUT16, 7 = CLUT32.
 void OnClutTexture(int texFormat);
 // Bounding-box culling test in Execute_Prim; passed = drawn.

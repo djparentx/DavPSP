@@ -368,6 +368,7 @@ u32 sceGeListEnQueue(u32 listAddress, u32 stallAddress, int callbackId, u32 optP
 	auto optParam = PSPPointer<PspGeListArgs>::Create(optParamAddr);
 
 	bool runList;
+	perf::OnGeEnqueue(listAddress);  // TEMPORARY diagnostics
 	u32 listID = gpu->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, false, &runList);
 	if ((int)listID >= 0)
 		listID = LIST_ID_MAGIC ^ listID;
@@ -393,6 +394,7 @@ u32 sceGeListEnQueueHead(u32 listAddress, u32 stallAddress, int callbackId, u32 
 	auto optParam = PSPPointer<PspGeListArgs>::Create(optParamAddr);
 
 	bool runList;
+	perf::OnGeEnqueue(listAddress);  // TEMPORARY diagnostics
 	u32 listID = gpu->EnqueueList(listAddress, stallAddress, __GeSubIntrBase(callbackId), optParam, true, &runList);
 	if ((int)listID >= 0)
 		listID = LIST_ID_MAGIC ^ listID;
@@ -439,7 +441,10 @@ int sceGeListSync(u32 displayListID, u32 mode) {
 	if (!GeWorker::Enabled())
 		perf::GeSimSync(mode == 0);  // TEMPORARY diagnostics
 	hleEatCycles(220);  // Fudged without measuring, copying sceGeContinue.
-	return hleLogDebug(Log::sceGe, gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode));
+	perf::OnGeSyncBegin(false, mode == 0);  // TEMPORARY diagnostics
+	const int result = gpu->ListSync(LIST_ID_MAGIC ^ displayListID, mode);
+	perf::OnGeSyncEnd();  // TEMPORARY diagnostics
+	return hleLogDebug(Log::sceGe, result);
 }
 
 static u32 sceGeDrawSync(u32 mode) {
@@ -450,7 +455,10 @@ static u32 sceGeDrawSync(u32 mode) {
 		hleEatCycles(500000); //HACK(?) : Potential fix for Crash Tag Team Racing and a few Gundam games
 	else if (!PSP_CoreParameter().compat.flags().DrawSyncInstant)
 		hleEatCycles(1240);
-	return hleLogDebug(Log::sceGe, gpu->DrawSync(mode));
+	perf::OnGeSyncBegin(true, mode == 0);  // TEMPORARY diagnostics
+	const u32 result = gpu->DrawSync(mode);
+	perf::OnGeSyncEnd();  // TEMPORARY diagnostics
+	return hleLogDebug(Log::sceGe, result);
 }
 
 static int sceGeContinue() {

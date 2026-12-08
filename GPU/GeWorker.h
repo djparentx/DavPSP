@@ -63,5 +63,13 @@ bool HasDeferred();
 void OnStallAsync(bool busy, bool pending);
 // Diagnostics: stall updates that did not wait, of those busy, of those pending, since the last call; then resets.
 void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pending);
+// Diagnostics (stallseg): one sceGeListUpdateStallAddr with the GE thread on. wrapped = the new stall address is below
+// the list's previous one, bytes = size of the released segment (0 when wrapped or unknown), hashed = hashed for the
+// rewrite check (DAVPSP_STALLASYNC=1 or 2, segment up to 64 KB).
+void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed);
+// GE thread: a hashed segment changed between sceGeListUpdateStallAddr and the GE thread reading it.
+void OnStallRewrite();
+// Diagnostics: stall updates, wrapped, segment bytes, hashed, rewritten since the last call; then resets.
+void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten);
 
 }  // namespace GeWorker

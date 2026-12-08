@@ -70,6 +70,11 @@ inline void OnFbBind(bool sameFb, int commandsScanned) {
 	}
 }
 
+// VulkanQueueRunner::ApplyDepthStoreDiscard (render thread): render passes whose depth/stencil store is not needed
+// (the next pass on the framebuffer clears it), and of those, how many were set to DONT_CARE (DAVPSP_DEPTHDISCARD=1).
+inline std::atomic<uint32_t> g_dsDiscardPossible{ 0 };
+inline std::atomic<uint32_t> g_dsDiscardApplied{ 0 };
+
 // Audio time-stretch (audio thread): SoundTouch time, calls, tempo (x1000, summed and minimum), frames in/out, frames padded.
 inline std::atomic<uint64_t> g_stretchNs{ 0 };
 inline std::atomic<uint32_t> g_stretchCalls{ 0 };

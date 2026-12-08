@@ -347,6 +347,9 @@ public:
 	virtual ~TextureCacheCommon();
 
 	void LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Recorder *recorder);
+	// DavPSP (DAVPSP_CLUTSKIP=1): false only when LoadClut(clutAddr, loadBytes) would load exactly the CLUT already
+	// loaded, from RAM (not VRAM, not a rendered CLUT), so the draws already batched can stay batched.
+	bool ClutLoadChanges(u32 clutAddr, u32 loadBytes) const;
 	bool GetCurrentClutBuffer(GPUDebugBuffer &buffer);
 
 	// This updates nextTexture_ / nextFramebufferTexture_, which is then used by ApplyTexture.

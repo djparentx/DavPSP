@@ -850,6 +850,8 @@ int DrawEngineCommon::DecodeInds() {
 bool DrawEngineCommon::CanUseHardwareTransform(int prim) const {
 	if (!useHWTransform_)
 		return false;
+	if (allowHwLines_ && (prim == GE_PRIM_LINES || prim == GE_PRIM_LINE_STRIP))
+		return !gstate.isModeThrough();
 	return !gstate.isModeThrough() && prim != GE_PRIM_RECTANGLES && prim > GE_PRIM_LINE_STRIP;
 }
 

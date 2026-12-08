@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "Common/Profiler/Profiler.h"
+#include "Common/TimeUtil.h"
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 
 #include "Common/Log.h"
@@ -52,6 +53,7 @@ DrawEngineVulkan::DrawEngineVulkan(Draw::DrawContext *draw)
 	: draw_(draw) {
 	decOptions_.expandAllWeightsToFloat = false;
 	decOptions_.expand8BitNormalsToFloat = false;
+	allowHwLines_ = getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 1;
 }
 
 void DrawEngineVulkan::InitDeviceObjects() {
@@ -71,9 +73,11 @@ void DrawEngineVulkan::InitDeviceObjects() {
 
 	VulkanContext *vulkan = (VulkanContext *)draw_->GetNativeObject(Draw::NativeObject::CONTEXT);
 	VkDevice device = vulkan->GetDevice();
+	perf::SetLineCaps(vulkan->GetDeviceFeatures().available.standard.wideLines != 0,
+		vulkan->GetPhysicalDeviceProperties().properties.limits.lineWidthRange[1]);  // TEMPORARY diagnostics
 
 	VulkanRenderManager *renderManager = (VulkanRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
-	pipelineLayout_ = renderManager->CreatePipelineLayout(bindingTypes, ARRAY_SIZE(bindingTypes), draw_->GetDeviceCaps().geometryShaderSupported, "drawengine_layout");
+	pipelineLayout_ =renderManager->CreatePipelineLayout(bindingTypes, ARRAY_SIZE(bindingTypes), draw_->GetDeviceCaps().geometryShaderSupported, "drawengine_layout");
 
 	pushUBO_ = (VulkanPushPool *)draw_->GetNativeObject(Draw::NativeObject::PUSH_POOL);
 	pushVertex_ = new VulkanPushPool(vulkan, "pushVertex", 4 * 1024 * 1024, 256, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
@@ -256,6 +260,8 @@ void DrawEngineVulkan::Flush() {
 		bool useElements;
 		{
 		PROFILE_THIS_SCOPE("fl_decode");  // TEMPORARY diagnostics
+		const double decStart = time_now_d();  // TEMPORARY diagnostics: one slow decode (bigdec)
+		const int decVertsBefore = numDecodedVerts_;
 		if (applySkinInDecode_ && (lastVType_ & GE_VTYPE_WEIGHT_MASK)) {
 			// If software skinning, we're predecoding into "decoded". So make sure we're done, then push that content.
 			DecodeVerts(dec_, decoded_);
@@ -269,9 +275,15 @@ void DrawEngineVulkan::Flush() {
 			u8 *dest = pushVertex_->Allocate(vertsToDecode * dec_->GetDecVtxFmt().stride, 4, &vbuf, &vbOffset);
 			DecodeVerts(dec_, dest);
 		}
+		const double decVertsEnd = time_now_d();  // TEMPORARY diagnostics
 
 		DecodeIndsAndGetData(&prim, &vertexCount, &maxIndex, &useElements, false);
+		const double decEnd = time_now_d();  // TEMPORARY diagnostics
+		if (decEnd - decStart > 0.005)
+			perf::OnBigDecode((decEnd - decStart) * 1000.0, (decVertsEnd - decStart) * 1000.0, numDecodedVerts_ - decVertsBefore, vertexCount, lastVType_, prim);
 		}
+		if (prim == GE_PRIM_LINES || prim == GE_PRIM_LINE_STRIP)
+			perf::OnHwLineDraw(vertexCount);  // TEMPORARY diagnostics
 
 		bool hasColor = (lastVType_ & GE_VTYPE_COL_MASK) != GE_VTYPE_COL_NONE;
 		if (gstate.isModeThrough()) {
@@ -285,7 +297,11 @@ void DrawEngineVulkan::Flush() {
 		if (textureNeedsApply) {
 			{
 				PROFILE_THIS_SCOPE("fl_tex");  // TEMPORARY diagnostics
+				const double texStart = time_now_d();  // TEMPORARY diagnostics: one slow ApplyTexture (bigtex)
 				textureCache_->ApplyTexture();
+				const double texMs = (time_now_d() - texStart) * 1000.0;
+				if (texMs > 5.0)
+					perf::OnBigTex(texMs, gstate.getTextureWidth(0), gstate.getTextureHeight(0), (int)gstate.getTextureFormat(), gstate.getTextureMaxLevel());
 			}
 			textureCache_->GetVulkanHandles(imageView, sampler);
 			if (imageView == VK_NULL_HANDLE)
@@ -294,12 +310,16 @@ void DrawEngineVulkan::Flush() {
 				sampler = nullSampler_;
 		}
 
-		if (!lastPipeline_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE | DIRTY_GEOMETRYSHADER_STATE) || prim != lastPrim_) {
+		// DavPSP: the topology also depends on hardware vs software transform (DAVPSP_HWLINES=1), not only on prim.
+		const VkPrimitiveTopology hwTopology = PrimTopology(prim, true);
+		const bool topologyChanged = (VkPrimitiveTopology)pipelineKey_.topology != hwTopology;
+		if (!lastPipeline_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE | DIRTY_GEOMETRYSHADER_STATE) || prim != lastPrim_ || topologyChanged) {
 			VulkanPipeline *pipeline = nullptr;
 			{
 			PROFILE_THIS_SCOPE("fl_state");  // TEMPORARY diagnostics
-			if (prim != lastPrim_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
+			if (prim != lastPrim_ || topologyChanged || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
 				ConvertStateToVulkanKey(*framebufferManager_, shaderManager_, prim, pipelineKey_, dynState_);
+				pipelineKey_.topology = hwTopology;
 			}
 
 			VulkanVertexShader *vshader = nullptr;
@@ -512,7 +532,11 @@ void DrawEngineVulkan::Flush() {
 				gstate_c.dstSquared = false;
 				{
 					PROFILE_THIS_SCOPE("fl_tex");  // TEMPORARY diagnostics
+					const double texStart = time_now_d();  // TEMPORARY diagnostics: one slow ApplyTexture (bigtex)
 					textureCache_->ApplyTexture();
+					const double texMs = (time_now_d() - texStart) * 1000.0;
+					if (texMs > 5.0)
+						perf::OnBigTex(texMs, gstate.getTextureWidth(0), gstate.getTextureHeight(0), (int)gstate.getTextureFormat(), gstate.getTextureMaxLevel());
 				}
 				gstate_c.pixelMapped = false;
 				textureCache_->GetVulkanHandles(imageView, sampler);
@@ -524,11 +548,13 @@ void DrawEngineVulkan::Flush() {
 					gstate_c.Dirty(DIRTY_BLEND_STATE);
 				}
 			}
-			if (!lastPipeline_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE | DIRTY_GEOMETRYSHADER_STATE) || prim != lastPrim_) {
+			// DavPSP: a hardware-transform line draw (DAVPSP_HWLINES=1) may have left a line topology in the key.
+			const bool topologyChanged = (VkPrimitiveTopology)pipelineKey_.topology != PrimTopology(prim, false);
+			if (!lastPipeline_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE | DIRTY_VERTEXSHADER_STATE | DIRTY_FRAGMENTSHADER_STATE | DIRTY_GEOMETRYSHADER_STATE) || prim != lastPrim_ || topologyChanged) {
 				VulkanPipeline *pipeline = nullptr;
 				{
 				PROFILE_THIS_SCOPE("fl_state");  // TEMPORARY diagnostics
-				if (prim != lastPrim_ || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
+				if (prim != lastPrim_ || topologyChanged || gstate_c.IsDirty(DIRTY_BLEND_STATE | DIRTY_VIEWPORTSCISSOR_STATE | DIRTY_RASTER_STATE | DIRTY_DEPTHSTENCIL_STATE)) {
 					ConvertStateToVulkanKey(*framebufferManager_, shaderManager_, prim, pipelineKey_, dynState_);
 				}
 

@@ -41,6 +41,10 @@
 #include "Core/Util/PPGeDraw.h"
 #include "Core/MemMapHelpers.h"
 #include "GPU/Common/DrawEngineCommon.h"
+#include "ext/xxhash.h"
+
+// TEMPORARY diagnostics (stallseg): last stall address per display list, emulation thread only.
+static u32 g_stallSegLast[64];
 #include "GPU/Common/FramebufferManagerCommon.h"
 #include "GPU/Common/TextureCacheCommon.h"
 #include "GPU/Common/SoftwareTransformCommon.h"
@@ -79,6 +83,8 @@ static unsigned int g_posts;
 static unsigned int g_queued;
 static int g_stallAsync;
 static unsigned int g_stallCalls, g_stallBusy, g_stallPending;
+static unsigned int g_segCalls, g_segWrap, g_segHashed, g_segRewrite;
+static unsigned long long g_segBytes;
 static double g_workMs;
 
 void Configure(bool vulkan) {
@@ -113,6 +119,32 @@ void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pendi
 	*busy = g_stallBusy;
 	*pending = g_stallPending;
 	g_stallCalls = g_stallBusy = g_stallPending = 0;
+}
+
+void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_segCalls++;
+	if (wrapped)
+		g_segWrap++;
+	g_segBytes += bytes;
+	if (hashed)
+		g_segHashed++;
+}
+
+void OnStallRewrite() {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_segRewrite++;
+}
+
+void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*calls = g_segCalls;
+	*wrapped = g_segWrap;
+	*bytes = g_segBytes;
+	*hashed = g_segHashed;
+	*rewritten = g_segRewrite;
+	g_segCalls = g_segWrap = g_segHashed = g_segRewrite = 0;
+	g_segBytes = 0;
 }
 
 bool Enabled() {
@@ -660,6 +692,7 @@ u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<Ps
 
 	DisplayList &dl = dls[id];
 	dl.id = id;
+	g_stallSegLast[id] = stall & 0x0FFFFFFF;  // TEMPORARY diagnostics (stallseg)
 	dl.startpc = listpc & 0x0FFFFFFF;
 	dl.pc = listpc & 0x0FFFFFFF;
 	dl.stall = stall & 0x0FFFFFFF;
@@ -739,6 +772,21 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	// worker already deferred before returning. Same conditions as ProcessDLQueue posting to the GE thread. The list
 	// state is checked on the GE thread, so a list that already completed there returns 0 instead of
 	// SCE_KERNEL_ERROR_ALREADY.
+	// TEMPORARY diagnostics (stallseg, GE thread on): the segment this update releases, from the previous stall
+	// address of the list to the new one. wrapped = the new stall is below the previous one.
+	u32 segStart = 0, segBytes = 0;
+	bool segWrapped = false;
+	if (GeWorker::Enabled() && !GeWorker::OnWorker() && listid >= 0 && listid < DisplayListMaxCount) {
+		const u32 prevStall = g_stallSegLast[listid];
+		const u32 newStall = newstall & 0x0FFFFFFF;
+		segWrapped = prevStall != 0 && newStall < prevStall;
+		if (prevStall != 0 && newStall > prevStall && Memory::IsValidRange(prevStall, newStall - prevStall)) {
+			segStart = prevStall;
+			segBytes = newStall - prevStall;
+		}
+		g_stallSegLast[listid] = newStall;
+	}
+
 	const int stallMode = GeWorker::StallAsyncMode();
 	if (stallMode != 0 && !GeWorker::OnWorker() && !resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
 		*runList = false;
@@ -746,7 +794,14 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 			return SCE_KERNEL_ERROR_INVALID_ID;
 		const u32 stall = newstall & 0x0FFFFFFF;
 		const u64 ticks = CoreTiming::GetTicks();
-		GeWorker::Queue([this, listid, stall, ticks]() {
+		// TEMPORARY diagnostics (stallseg): hash the released segment now, again on the GE thread before it reads it.
+		// A different hash = the CPU rewrote list memory the GE had not read yet. Segments over 64 KB are not hashed.
+		const bool segHash = segBytes != 0 && segBytes <= 65536;
+		const uint64_t segHashValue = segHash ? XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) : 0;
+		GeWorker::OnStallSegment(segWrapped, segBytes, segHash);
+		GeWorker::Queue([this, listid, stall, ticks, segHash, segStart, segBytes, segHashValue]() {
+			if (segHash && XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) != segHashValue)
+				GeWorker::OnStallRewrite();  // TEMPORARY diagnostics
 			DisplayList &dl = dls[listid];
 			if (dl.state == PSP_GE_DL_STATE_NONE || dl.state == PSP_GE_DL_STATE_COMPLETED)
 				return;
@@ -760,6 +815,8 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		return 0;
 	}
 
+	if (GeWorker::Enabled() && !GeWorker::OnWorker())
+		GeWorker::OnStallSegment(segWrapped, segBytes, false);  // TEMPORARY diagnostics
 	GeWorker::Barrier("UpdateStall");  // DavPSP GE thread
 	*runList = false;
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)

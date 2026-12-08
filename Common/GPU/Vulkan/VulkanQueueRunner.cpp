@@ -5,6 +5,7 @@
 #include "Common/GPU/Vulkan/VulkanRenderManager.h"
 #include "Common/Log.h"
 #include "Common/TimeUtil.h"
+#include "Common/System/PerfTimes.h"  // TEMPORARY diagnostics
 
 using namespace PPSSPP_VK;
 
@@ -278,6 +279,65 @@ void VulkanQueueRunner::PreprocessSteps(std::vector<VKRStep *> &steps) {
 		}
 		if (hacksEnabled_ & QUEUE_HACK_RENDERPASS_MERGE) {
 			ApplyRenderPassMerge(steps);
+		}
+	}
+
+	ApplyDepthStoreDiscard(steps);
+}
+
+// DavPSP: a render pass need not store depth (or stencil) when the next render pass on the same framebuffer in this
+// frame clears it or doesn't care about it, over the whole framebuffer, and nothing in between reads that framebuffer
+// (copy, blit, readback, texture or input). Counted always (diagnostics); applied only with DAVPSP_DEPTHDISCARD=1.
+// The last pass on a framebuffer in the frame keeps its stores.
+void VulkanQueueRunner::ApplyDepthStoreDiscard(std::vector<VKRStep *> &steps) {
+	static const bool apply = getenv("DAVPSP_DEPTHDISCARD") && atoi(getenv("DAVPSP_DEPTHDISCARD")) == 1;
+	auto touches = [](const VKRStep *step, const VKRFramebuffer *fb) {
+		switch (step->stepType) {
+		case VKRStepType::COPY:
+			return step->copy.src == fb || step->copy.dst == fb;
+		case VKRStepType::BLIT:
+			return step->blit.src == fb || step->blit.dst == fb;
+		case VKRStepType::READBACK:
+			return step->readback.src == fb;
+		default:
+			break;
+		}
+		for (size_t k = 0; k < step->preTransitions.size(); k++) {
+			if (step->preTransitions[k].fb == fb)
+				return true;
+		}
+		return step->dependencies.contains(const_cast<VKRFramebuffer *>(fb));
+	};
+	for (int j = 0; j < (int)steps.size(); j++) {
+		VKRStep *step = steps[j];
+		if (step->stepType != VKRStepType::RENDER || !step->render.framebuffer || step->render.numReads != 0)
+			continue;
+		if (step->render.depthStore != VKRRenderPassStoreAction::STORE && step->render.stencilStore != VKRRenderPassStoreAction::STORE)
+			continue;
+		VKRFramebuffer *fb = step->render.framebuffer;
+		for (int i = j + 1; i < (int)steps.size(); i++) {
+			VKRStep *next = steps[i];
+			if (next->stepType == VKRStepType::RENDER && next->render.framebuffer == fb) {
+				const VkRect2D &area = next->render.renderArea;
+				const bool fullArea = area.offset.x == 0 && area.offset.y == 0 && (int)area.extent.width >= fb->width && (int)area.extent.height >= fb->height;
+				if (!fullArea || touches(next, fb))
+					break;
+				const bool depthDiscard = step->render.depthStore == VKRRenderPassStoreAction::STORE && next->render.depthLoad != VKRRenderPassLoadAction::KEEP;
+				const bool stencilDiscard = step->render.stencilStore == VKRRenderPassStoreAction::STORE && next->render.stencilLoad != VKRRenderPassLoadAction::KEEP;
+				if (depthDiscard || stencilDiscard) {
+					perf::g_dsDiscardPossible.fetch_add(1, std::memory_order_relaxed);
+					if (apply) {
+						if (depthDiscard)
+							step->render.depthStore = VKRRenderPassStoreAction::DONT_CARE;
+						if (stencilDiscard)
+							step->render.stencilStore = VKRRenderPassStoreAction::DONT_CARE;
+						perf::g_dsDiscardApplied.fetch_add(1, std::memory_order_relaxed);
+					}
+				}
+				break;
+			}
+			if (next->stepType != VKRStepType::RENDER_SKIP && touches(next, fb))
+				break;
 		}
 	}
 }

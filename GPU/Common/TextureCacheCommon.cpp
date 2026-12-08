@@ -1550,6 +1550,16 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 	clutMaxBytes_ = std::max(clutMaxBytes_, loadBytes);
 }
 
+bool TextureCacheCommon::ClutLoadChanges(u32 clutAddr, u32 loadBytes) const {
+	if (loadBytes == 0)
+		return false;  // LoadClut ignores it.
+	if (loadBytes != clutTotalBytes_ || clutRenderAddress_ != 0xFFFFFFFF)
+		return true;
+	if (Memory::IsVRAMAddress(clutAddr) || !Memory::IsValidRange(clutAddr, loadBytes))
+		return true;
+	return memcmp(clutBufRaw_, Memory::GetPointerUnchecked(clutAddr), loadBytes) != 0;
+}
+
 void TextureCacheCommon::UnswizzleFromMem(u32 *dest, u32 destPitch, const u8 *texptr, u32 bufw, u32 height, u32 bytesPerPixel) {
 	// Note: bufw is always aligned to 16 bytes, so rowWidth is always >= 16.
 	const u32 rowWidth = (bytesPerPixel > 0) ? (bufw * bytesPerPixel) : (bufw / 2);

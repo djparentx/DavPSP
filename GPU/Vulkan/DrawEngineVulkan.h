@@ -159,6 +159,8 @@ private:
 
 	void ApplyDrawStateLate(VulkanRenderManager *renderManager, bool applyStencilRef, uint8_t stencilRef, bool useBlendConstant);
 	void ConvertStateToVulkanKey(FramebufferManagerVulkan &fbManager, ShaderManagerVulkan *shaderManager, int prim, VulkanPipelineRasterStateKey &key, VulkanDynamicState &dynState);
+	// DavPSP: pipeline topology for prim; hw = hardware transform (DAVPSP_HWLINES=1 draws lines as lines there).
+	VkPrimitiveTopology PrimTopology(int prim, bool hw) const;
 	void BindShaderBlendTex();
 
 	void DestroyDeviceObjects();

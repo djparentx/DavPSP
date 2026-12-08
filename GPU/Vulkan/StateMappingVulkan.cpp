@@ -115,6 +115,16 @@ static const VkLogicOp logicOps[] = {
 	VK_LOGIC_OP_SET,
 };
 
+VkPrimitiveTopology DrawEngineVulkan::PrimTopology(int prim, bool hw) const {
+	if (hw && allowHwLines_) {
+		if (prim == GE_PRIM_LINES)
+			return VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
+		if (prim == GE_PRIM_LINE_STRIP)
+			return VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+	}
+	return primToVulkan[prim];
+}
+
 // In Vulkan, we simply collect all the state together into a "pipeline key" - we don't actually set any state here
 // (the caller is responsible for setting the little dynamic state that is supported, dynState).
 void DrawEngineVulkan::ConvertStateToVulkanKey(FramebufferManagerVulkan &fbManager, ShaderManagerVulkan *shaderManager, int prim, VulkanPipelineRasterStateKey &key, VulkanDynamicState &dynState) {

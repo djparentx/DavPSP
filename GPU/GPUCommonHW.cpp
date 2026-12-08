@@ -502,6 +502,24 @@ void GPUCommonHW::UpdateCmdInfo() {
 	} else {
 		cmdInfo_[GE_CMD_TEXFUNC].RemoveDirty(DIRTY_TEX_ALPHA_MUL);
 	}
+
+	// DavPSP, DAVPSP_CLUTSKIP=1: the CLUT address alone changes nothing the batched draws use (only LOADCLUT reads it),
+	// so it no longer flushes; Execute_LoadClut flushes only when the loaded CLUT data changes.
+	if (ClutSkipEnabled()) {
+		cmdInfo_[GE_CMD_CLUTADDR].flags &= ~FLAG_FLUSHBEFOREONCHANGE;
+		cmdInfo_[GE_CMD_CLUTADDRUPPER].flags &= ~FLAG_FLUSHBEFOREONCHANGE;
+		cmdInfo_[GE_CMD_LOADCLUT].flags &= ~FLAG_FLUSHBEFOREONCHANGE;
+	} else {
+		cmdInfo_[GE_CMD_CLUTADDR].flags |= FLAG_FLUSHBEFOREONCHANGE;
+		cmdInfo_[GE_CMD_CLUTADDRUPPER].flags |= FLAG_FLUSHBEFOREONCHANGE;
+		cmdInfo_[GE_CMD_LOADCLUT].flags |= FLAG_FLUSHBEFOREONCHANGE;
+	}
+}
+
+// DavPSP: DAVPSP_CLUTSKIP=1, read once.
+bool GPUCommonHW::ClutSkipEnabled() {
+	static const bool on = getenv("DAVPSP_CLUTSKIP") && atoi(getenv("DAVPSP_CLUTSKIP")) == 1;
+	return on;
 }
 
 void GPUCommonHW::BeginHostFrame(const DisplayLayoutConfig &config) {
@@ -1523,6 +1541,13 @@ void GPUCommonHW::Execute_TexLevel(u32 op, u32 diff) {
 }
 
 void GPUCommonHW::Execute_LoadClut(u32 op, u32 diff) {
+	if (ClutSkipEnabled()) {
+		// The flush flags are off for the CLUT commands (UpdateCmdInfo): flush here only if the data changes.
+		const bool changes = recorder_.IsActive() || textureCache_->ClutLoadChanges(gstate.getClutAddress(), gstate.getClutLoadBytes());
+		if (changes)
+			drawEngineCommon_->Flush();
+		perf::OnClutLoad(!changes);  // TEMPORARY diagnostics
+	}
 	gstate_c.Dirty(DIRTY_TEXTURE_PARAMS);
 	textureCache_->LoadClut(gstate.getClutAddress(), gstate.getClutLoadBytes(), &recorder_);
 }

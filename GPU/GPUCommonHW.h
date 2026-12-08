@@ -90,6 +90,7 @@ private:
 protected:
 	size_t FormatGPUStatsCommon(char *buf, size_t size);
 	void UpdateCmdInfo() override;
+	static bool ClutSkipEnabled();
 
 	void PreExecuteOp(u32 op, u32 diff) override;
 	void ClearCacheNextFrame() override;

@@ -263,6 +263,15 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 	GeWorker::TakeWorkStats(&posts, &queued, &workMs);
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s queued/s=%.0f work/job=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
 		totalWait / s, queued / s, (posts + queued) ? workMs / (posts + queued) : 0.0);
+	{
+		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
+		unsigned long long segBytes = 0;
+		GeWorker::TakeStallSegStats(&segCalls, &segWrap, &segBytes, &segHashed, &segRewrite);
+		if (segCalls) {
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  wrap/s=%.0f avgbytes=%.0f hashed/s=%.0f rewrite/s=%.0f\n", t, "stallsg", "-", segCalls / s, "-", "-",
+				segWrap / s, (double)segBytes / segCalls, segHashed / s, segRewrite / s);
+		}
+	}
 	if (GeWorker::StallAsyncMode() != 0) {
 		unsigned int stallCalls = 0, stallBusy = 0, stallPending = 0;
 		GeWorker::TakeStallStats(&stallCalls, &stallBusy, &stallPending);
@@ -292,8 +301,10 @@ static void WriteGpuSteps(FILE *f, double t, double s) {
 		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  draws/s=%.0f %s\n", t, "gpupass", i + 1, g.count / s, g.ms / s,
 			total > 0.0 ? g.ms * 100.0 / total : 0.0, g.draws / s, steps[i].first.c_str());
 	}
-	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  frames/s=%.1f ms/frame=%.2f passes=%u\n", t, "gpupass", "-", frames / s, total / s, 100.0,
-		frames / s, frames ? total / frames : 0.0, (unsigned int)steps.size());
+	const unsigned int dsPossible = g_dsDiscardPossible.exchange(0, std::memory_order_relaxed);
+	const unsigned int dsApplied = g_dsDiscardApplied.exchange(0, std::memory_order_relaxed);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  frames/s=%.1f ms/frame=%.2f passes=%u dsdiscard=%.0f/s applied=%.0f/s\n", t, "gpupass", "-", frames / s, total / s, 100.0,
+		frames / s, frames ? total / frames : 0.0, (unsigned int)steps.size(), dsPossible / s, dsApplied / s);
 }
 
 static FILE *DetailLog() {
@@ -317,6 +328,10 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# hotge: native code where the GE thread spends its CPU time (DAVPSP_GE_THREAD=1 and DAVPSP_HOTPC=1), same columns as hotnat; anon = generated code with no module (vertex decoder JIT). '=' line: samples in the second, 1 per ms of GE thread CPU time.\n");
 			fprintf(detailLog, "# hotnat: native code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1): profiler category open at the sample, then for the davpsp binary @function start offset + function name (from the binary's own symbol table), for other modules @symbol offset from the module base + module:nearest exported symbol (a non-exported function shows as the export before it); libc memory/string functions as libc.so.6:name* = nearest start of the implementation libc chose for this CPU, within 0x800 bytes, or module + 64-byte block offset when there is none (bases on '# hotnat module' lines).\n");
 			fprintf(detailLog, "# hotpc: guest code where the emulation thread spends its CPU time (only with DAVPSP_HOTPC=1). hitch: a host frame over %.0f ms and over twice the last interval's average host frame, with its largest profiler categories.\n", HITCH_MS);
+			fprintf(detailLog, "# clutskp (DAVPSP_CLUTSKIP=1): count = LOADCLUT commands/s, pct = %% of them that loaded the same data and kept the draw batch (no flush). hwline (DAVPSP_HWLINES=1): hardware-transform line draws/s, vertices/s, device wideLines feature and max line width. gpupass '-' line: dsdiscard = render passes/s whose depth/stencil store is not needed (next pass on the framebuffer clears it), applied = set to don't-care (DAVPSP_DEPTHDISCARD=1).\n");
+			fprintf(detailLog, "# bigdec: flushes/s whose vertex decode took over 5 ms; ms = the slowest one, vertms = its vertex part, decoded and drawn vertices, vertex type, prim. bigtex: ApplyTexture calls/s over 5 ms; ms = the slowest one, its texture size, GE format, max mip level.\n");
+			fprintf(detailLog, "# dsync: count = list enqueues/s, ms = ms/s in sceGeDrawSync+sceGeListSync (mode 0); drawsync/listsync calls/s and ms/s; enq->sync = avg ms from the last enqueue to a waiting sync; sync->enq = avg ms from a sync returning to the next enqueue; lists = distinct list addresses; reuse/s = enqueues at the address of the list just synced.\n");
+			fprintf(detailLog, "# stallsg (GE thread on): count = sceGeListUpdateStallAddr/s, wrap/s = new stall below the list's previous one, avgbytes = released segment size, hashed/s and rewrite/s = segments the CPU changed before the GE thread read them (DAVPSP_STALLASYNC=1 or 2). diag log own%%/oth%%: CPU of this process / of everything else, %% of one core.\n");
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
 	}
@@ -867,6 +882,32 @@ static std::unordered_map<uint32_t, unsigned int> clutDistinct;
 static unsigned int clutPalFormats[4];
 static unsigned long long clutBytes;
 static unsigned int clutTexBinds[4];  // CLUT4, CLUT8, CLUT16, CLUT32
+static unsigned int clutLoads, clutLoadSkips;
+static unsigned int hwLineDraws;
+static unsigned long long hwLineVerts;
+static int lineCapsWide = -1;
+static float lineCapsMax;
+struct BigDec {
+	double ms, vertMs;
+	int decodedVerts, drawVerts;
+	uint32_t vtype;
+	int prim;
+};
+static unsigned int bigDecCount;
+static BigDec bigDecWorst{};
+struct BigTex {
+	double ms;
+	int w, h, format, maxLevel;
+};
+static unsigned int bigTexCount;
+static BigTex bigTexWorst{};
+// dsync (emulation thread): list enqueues and syncs.
+static unsigned int dsEnqueues, dsDrawSyncs, dsListSyncs, dsReuse, dsEnqToSyncN, dsSyncToEnqN;
+static double dsDrawSyncMs, dsListSyncMs, dsEnqToSyncMs, dsSyncToEnqMs;
+static std::unordered_map<uint32_t, unsigned int> dsDistinct;
+static double dsLastEnqueue, dsLastSyncEnd, dsSyncStart;
+static uint32_t dsLastEnqAddr, dsLastSyncedAddr;
+static bool dsHaveEnqueue, dsHaveSyncEnd, dsSyncIsDraw, dsSyncWait;
 struct VtxFmtTally {
 	unsigned long long verts;
 	unsigned int calls;
@@ -943,6 +984,78 @@ void OnClutUpdate(bool same, uint32_t hash, int palFormat, uint32_t bytes) {
 	if (palFormat >= 0 && palFormat < 4)
 		clutPalFormats[palFormat]++;
 	clutBytes += bytes;
+}
+
+void OnClutLoad(bool skipped) {
+	clutLoads++;
+	if (skipped)
+		clutLoadSkips++;
+}
+
+void OnHwLineDraw(int verts) {
+	hwLineDraws++;
+	hwLineVerts += verts > 0 ? verts : 0;
+}
+
+void SetLineCaps(bool wideLines, float maxWidth) {
+	lineCapsWide = wideLines ? 1 : 0;
+	lineCapsMax = maxWidth;
+}
+
+void OnBigDecode(double ms, double vertMs, int decodedVerts, int drawVerts, uint32_t vtype, int prim) {
+	bigDecCount++;
+	if (ms > bigDecWorst.ms)
+		bigDecWorst = { ms, vertMs, decodedVerts, drawVerts, vtype, prim };
+}
+
+void OnBigTex(double ms, int w, int h, int format, int maxLevel) {
+	bigTexCount++;
+	if (ms > bigTexWorst.ms)
+		bigTexWorst = { ms, w, h, format, maxLevel };
+}
+
+void OnGeEnqueue(uint32_t listAddr) {
+	const double now = time_now_d();
+	dsEnqueues++;
+	dsDistinct[listAddr]++;
+	if (dsHaveSyncEnd) {
+		// First enqueue after a sync returned: time the CPU spent building before it.
+		dsSyncToEnqMs += (now - dsLastSyncEnd) * 1000.0;
+		dsSyncToEnqN++;
+		if (listAddr == dsLastSyncedAddr)
+			dsReuse++;
+		dsHaveSyncEnd = false;
+	}
+	dsLastEnqueue = now;
+	dsLastEnqAddr = listAddr;
+	dsHaveEnqueue = true;
+}
+
+void OnGeSyncBegin(bool drawSync, bool wait) {
+	dsSyncStart = time_now_d();
+	dsSyncIsDraw = drawSync;
+	dsSyncWait = wait;
+	if (wait && dsHaveEnqueue) {
+		dsEnqToSyncMs += (dsSyncStart - dsLastEnqueue) * 1000.0;
+		dsEnqToSyncN++;
+	}
+}
+
+void OnGeSyncEnd() {
+	const double now = time_now_d();
+	if (!dsSyncWait)
+		return;
+	const double ms = (now - dsSyncStart) * 1000.0;
+	if (dsSyncIsDraw) {
+		dsDrawSyncs++;
+		dsDrawSyncMs += ms;
+	} else {
+		dsListSyncs++;
+		dsListSyncMs += ms;
+	}
+	dsLastSyncEnd = now;
+	dsLastSyncedAddr = dsLastEnqAddr;
+	dsHaveSyncEnd = true;
 }
 
 void OnClutTexture(int texFormat) {
@@ -1102,6 +1215,44 @@ static void WriteGeStats(FILE *f, double t, double s) {
 		clutTexBinds[i] = 0;
 	}
 	clutBytes = 0;
+	// DAVPSP_CLUTSKIP=1: LOADCLUT commands and those that kept the batch (same data).
+	if (clutLoads) {
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6.1f  loads=%.0f/s flushskip=%.0f/s\n", t, "clutskp", "-", clutLoads / s, "-",
+			clutLoadSkips * 100.0 / clutLoads, clutLoads / s, clutLoadSkips / s);
+	}
+	clutLoads = clutLoadSkips = 0;
+	// DAVPSP_HWLINES=1: hardware-transform line draws; device line caps.
+	if (hwLineDraws || lineCapsWide >= 0) {
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  verts=%.0f/s wideLines=%d maxWidth=%.1f\n", t, "hwline", "-", hwLineDraws / s, "-", "-",
+			hwLineVerts / s, lineCapsWide, lineCapsMax);
+	}
+	hwLineDraws = 0;
+	hwLineVerts = 0;
+	// Slowest single decode / ApplyTexture over 5 ms in the second.
+	if (bigDecCount) {
+		fprintf(f, "%7.1f %-6s %4s %9u %9.2f %6s  vertms=%.2f decverts=%d drawverts=%d vtype=%08x prim=%s\n", t, "bigdec", "-", bigDecCount, bigDecWorst.ms, "-",
+			bigDecWorst.vertMs, bigDecWorst.decodedVerts, bigDecWorst.drawVerts, bigDecWorst.vtype,
+			bigDecWorst.prim >= 0 && bigDecWorst.prim < 8 ? primNames[bigDecWorst.prim] : "?");
+	}
+	bigDecCount = 0;
+	bigDecWorst = {};
+	if (bigTexCount) {
+		fprintf(f, "%7.1f %-6s %4s %9u %9.2f %6s  %dx%d fmt=%d maxlevel=%d\n", t, "bigtex", "-", bigTexCount, bigTexWorst.ms, "-",
+			bigTexWorst.w, bigTexWorst.h, bigTexWorst.format, bigTexWorst.maxLevel);
+	}
+	bigTexCount = 0;
+	bigTexWorst = {};
+	// List enqueues and syncs (emulation thread).
+	if (dsEnqueues || dsDrawSyncs || dsListSyncs) {
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  drawsync=%.0f/s %.2fms/s listsync=%.0f/s %.2fms/s enq->sync=%.2fms sync->enq=%.2fms lists=%u reuse=%.0f/s\n",
+			t, "dsync", "-", dsEnqueues / s, (dsDrawSyncMs + dsListSyncMs) / s, "-",
+			dsDrawSyncs / s, dsDrawSyncMs / s, dsListSyncs / s, dsListSyncMs / s,
+			dsEnqToSyncN ? dsEnqToSyncMs / dsEnqToSyncN : 0.0, dsSyncToEnqN ? dsSyncToEnqMs / dsSyncToEnqN : 0.0,
+			(unsigned int)dsDistinct.size(), dsReuse / s);
+	}
+	dsEnqueues = dsDrawSyncs = dsListSyncs = dsReuse = dsEnqToSyncN = dsSyncToEnqN = 0;
+	dsDrawSyncMs = dsListSyncMs = dsEnqToSyncMs = dsSyncToEnqMs = 0.0;
+	dsDistinct.clear();
 
 	// Vertex formats: top 10 by vertices decoded.
 	std::vector<std::pair<uint32_t, VtxFmtTally>> vf(vtxFmts.begin(), vtxFmts.end());
@@ -1215,6 +1366,34 @@ static void WriteHitch(double frameMs) {
 }
 
 // Busy % of each core since the last call, from /proc/stat.
+// TEMPORARY diagnostics: this process's CPU time over the interval, in % of one core (0-400 on 4 cores).
+static unsigned long long lastOwnTicks;
+static bool haveOwnTicks;
+static float ReadOwnCpu(double secs) {
+	FILE *f = fopen("/proc/self/stat", "r");
+	if (!f)
+		return -1.0f;
+	char buf[1024];
+	const size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+	fclose(f);
+	buf[n] = 0;
+	// Fields after the command name (which can contain spaces): state is field 3, utime 14, stime 15.
+	const char *p = strrchr(buf, ')');
+	if (!p)
+		return -1.0f;
+	unsigned long long utime = 0, stime = 0;
+	if (sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+		return -1.0f;
+	const unsigned long long ticks = utime + stime;
+	float pct = -1.0f;
+	const long hz = sysconf(_SC_CLK_TCK);
+	if (haveOwnTicks && hz > 0 && secs > 0.0)
+		pct = (float)((double)(ticks - lastOwnTicks) * 100.0 / ((double)hz * secs));
+	lastOwnTicks = ticks;
+	haveOwnTicks = true;
+	return pct;
+}
+
 static void ReadCoreBusy(float out[MAX_CORES]) {
 	for (int i = 0; i < MAX_CORES; i++)
 		out[i] = -1.0f;
@@ -1414,6 +1593,11 @@ static float ProfTotalMs(int frames) {
 }
 
 // TEMPORARY diagnostics: one line per second to DIAG_LOG_PATH.
+static int EnvInt(const char *name) {
+	const char *v = getenv(name);
+	return v ? atoi(v) : 0;
+}
+
 static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, float syncMs, double intervalSec) {
 	if (!diagLogTried) {
 		diagLogTried = true;
@@ -1433,13 +1617,13 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			for (const ProfColumn &col : profColumns)
 				fprintf(diagLog, " %6s", col.header);
 			fprintf(diagLog, " %6s %6s", "other", "prof");
-			fprintf(diagLog, " %6s %3s %6s %6s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %5s %6s %6s %6s\n",
+			fprintf(diagLog, " %6s %3s %6s %6s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %5s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %6s %5s %6s %6s %6s %6s %6s\n",
 				"pspMHz", "f30", "f30dly", "f30us", "vbw",
 				"gpu%", "socC", "gpuC", "c0%", "c1%", "c2%", "c3%",
 				"jblk", "jinv", "jclr",
 				"ivdc", "ivrp", "ivbt", "ivcp", "ivpgf", "ivoth", "ivhash",
 				"dcms", "rpms", "btms", "cpms",
-				"vfmt", "skin", "morph", "vdmiss");
+				"vfmt", "skin", "morph", "vdmiss", "own%", "oth%");
 		}
 	}
 	if (!diagLog)
@@ -1450,13 +1634,15 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
 			g_Config.iInflightFrames, (int)hotPcEnabled,
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
-			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode());
+			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
+			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
+			EnvInt("DAVPSP_CLUTSKIP"), EnvInt("DAVPSP_HWLINES"), EnvInt("DAVPSP_DEPTHDISCARD"));
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -1492,15 +1678,24 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		gpuZone = FindThermalZone("gpu-thermal");
 	float coreBusy[MAX_CORES];
 	ReadCoreBusy(coreBusy);
+	const float ownCpu = ReadOwnCpu(secs);
+	float coreSum = 0.0f;
+	bool coreKnown = true;
+	for (int i = 0; i < MAX_CORES; i++) {
+		if (coreBusy[i] < 0.0f)
+			coreKnown = false;
+		coreSum += coreBusy[i];
+	}
+	const float otherCpu = (coreKnown && ownCpu >= 0.0f) ? std::max(coreSum - ownCpu, 0.0f) : -1.0f;
 	const int f30 = g_Config.bForce30FPS ? force30CheatState : 0;
-	fprintf(diagLog, " %6d %3d %6.1f %6.0f %5.1f %5d %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.0f %5.0f %5.0f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %5d %6.1f %6.1f %6.1f\n",
+	fprintf(diagLog, " %6d %3d %6.1f %6.0f %5.1f %5d %5.1f %5.1f %5.1f %5.1f %5.1f %5.1f %5.0f %5.0f %5.0f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %6.2f %5d %6.1f %6.1f %6.1f %6.1f %6.1f\n",
 		CoreTiming::GetClockFrequencyHz() / 1000000, f30, f30Delays / secs, f30Delays ? f30DelayUs / f30Delays : 0.0, vblankWaits / secs,
 		ReadGpuLoad(), ReadZoneTemp(socZone), ReadZoneTemp(gpuZone), coreBusy[0], coreBusy[1], coreBusy[2], coreBusy[3],
 		jitBlocksCompiled / secs, jitBlocksDestroyed / secs, jitCacheClears / secs,
 		invCount[INV_SRC_DCACHE] / gf, invCount[INV_SRC_REPLACE] / gf, invCount[INV_SRC_BLOCKXFER] / gf, invCount[INV_SRC_GECOPY] / gf,
 		invCount[INV_SRC_PGF] / gf, invCount[INV_SRC_OTHER] / gf, invHashCount / gf,
 		invMs[INV_SRC_DCACHE] / gf, invMs[INV_SRC_REPLACE] / gf, invMs[INV_SRC_BLOCKXFER] / gf, invMs[INV_SRC_GECOPY] / gf,
-		(int)vtypesSeen.size(), primSkin / gf, primMorph / gf, decoderMisses / secs);
+		(int)vtypesSeen.size(), primSkin / gf, primMorph / gf, decoderMisses / secs, ownCpu, otherCpu);
 	fflush(diagLog);
 
 	if (FILE *f = DetailLog()) {

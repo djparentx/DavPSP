@@ -289,6 +289,7 @@ private:
 	static void ApplyMGSHack(std::vector<VKRStep *> &steps);
 	static void ApplySonicHack(std::vector<VKRStep *> &steps);
 	static void ApplyRenderPassMerge(std::vector<VKRStep *> &steps);
+	static void ApplyDepthStoreDiscard(std::vector<VKRStep *> &steps);  // DavPSP
 
 	static void SetupTransferDstWriteAfterWrite(VKRImage &img, VkImageAspectFlags aspect, VulkanBarrierBatch *recordBarrier);
 
