@@ -74,6 +74,12 @@ void OnStallRewrite();
 void OnStallInline(double ms);
 // Diagnostics: inline stall continuations and their ms since the last call; then resets.
 void TakeStallInlineStats(unsigned int *calls, double *ms);
+// Largest released list segment (bytes) whose continuation runs on the emulation thread; 0 = never (DAVPSP_STALLINL=0).
+uint32_t StallInlineMaxBytes();
+// Diagnostics (stallinl), emulation thread: a stall update's continuation was routed inline or to the GE thread.
+void OnStallRoute(bool inlined, uint32_t bytes);
+// Diagnostics: routed inline / to the GE thread and their bytes since the last call; then resets.
+void TakeStallRouteStats(unsigned int *inlined, unsigned long long *inlineBytes, unsigned int *worker, unsigned long long *workerBytes);
 // Diagnostics: stall updates, wrapped, segment bytes, hashed, rewritten since the last call; then resets.
 void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten);
 

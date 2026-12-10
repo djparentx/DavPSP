@@ -276,9 +276,14 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 		unsigned int inlineCalls = 0;
 		double inlineMs = 0.0;
 		GeWorker::TakeStallInlineStats(&inlineCalls, &inlineMs);
-		if (inlineCalls) {
-			fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  ms/run=%.3f\n", t, "stallinl", "-", inlineCalls / s, inlineMs / s, "-",
-				inlineMs / inlineCalls);
+		unsigned int routeInline = 0, routeWorker = 0;
+		unsigned long long routeInlineBytes = 0, routeWorkerBytes = 0;
+		GeWorker::TakeStallRouteStats(&routeInline, &routeInlineBytes, &routeWorker, &routeWorkerBytes);
+		if (inlineCalls || routeWorker) {
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  ms/run=%.3f inlbytes=%.0f worker/s=%.0f wrkbytes=%.0f max=%u\n", t, "stallinl", "-",
+				inlineCalls / s, inlineMs / s, "-", inlineCalls ? inlineMs / inlineCalls : 0.0,
+				routeInline ? (double)routeInlineBytes / routeInline : 0.0, routeWorker / s,
+				routeWorker ? (double)routeWorkerBytes / routeWorker : 0.0, GeWorker::StallInlineMaxBytes());
 		}
 	}
 	if (GeWorker::StallAsyncMode() != 0) {
@@ -340,7 +345,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# clutskp (DAVPSP_CLUTSKIP=1): count = LOADCLUT commands/s, pct = %% of them that loaded the same data and kept the draw batch (no flush). hwline (DAVPSP_HWLINES=1): hardware-transform line draws/s, vertices/s, device wideLines feature and max line width. gpupass '-' line: dsdiscard = render passes/s whose depth/stencil store is not needed (next pass on the framebuffer clears it), applied = set to don't-care (DAVPSP_DEPTHDISCARD=1).\n");
 			fprintf(detailLog, "# bigdec: flushes/s whose vertex decode took over 5 ms; ms = the slowest one, vertms = its vertex part, decoded and drawn vertices, vertex type, prim. bigtex: ApplyTexture calls/s over 5 ms; ms = the slowest one, its texture size, GE format, max mip level.\n");
 			fprintf(detailLog, "# dsync: count = list enqueues/s, ms = ms/s in sceGeDrawSync+sceGeListSync (mode 0); drawsync/listsync calls/s and ms/s; enq->sync = avg ms from the last enqueue to a waiting sync; sync->enq = avg ms from a sync returning to the next enqueue; lists = distinct list addresses; reuse/s = enqueues at the address of the list just synced.\n");
-			fprintf(detailLog, "# stallsg (GE thread on): count = sceGeListUpdateStallAddr/s, wrap/s = new stall below the list's previous one, avgbytes = released segment size, hashed/s and rewrite/s = segments the CPU changed before the GE thread read them (DAVPSP_STALLASYNC=1 or 2). stallinl (GE thread on): count = list continuations after sceGeListUpdateStallAddr run on the emulation thread per second, ms = their ms/s, ms per run. diag log own%%/oth%%: CPU of this process / of everything else, %% of one core.\n");
+			fprintf(detailLog, "# stallsg (GE thread on): count = sceGeListUpdateStallAddr/s, wrap/s = new stall below the list's previous one, avgbytes = released segment size, hashed/s and rewrite/s = segments the CPU changed before the GE thread read them (DAVPSP_STALLASYNC=1 or 2). stallinl (GE thread on): count = list continuations after sceGeListUpdateStallAddr run on the emulation thread per second, ms = their ms/s, ms per run, inlbytes = avg released bytes of those, worker/s and wrkbytes = continuations sent to the GE thread (release over max bytes, or size unknown), max = inline limit in bytes (0 = DAVPSP_STALLINL=0). diag log own%%/oth%%: CPU of this process / of everything else, %% of one core.\n");
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
 	}
@@ -1643,7 +1648,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
@@ -1651,7 +1656,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"));
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}

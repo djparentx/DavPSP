@@ -943,8 +943,11 @@ void hleSetFlipTime(double t) {
 	hleFlipTime = t;
 }
 
-void CallSyscall(MIPSOpcode op) {
-	PROFILE_THIS_SCOPE("syscall");
+// DavPSP diagnostics: DAVPSP_SYSDIAG=0 skips the per-syscall profiler scope and the hle timing (perf::OnSyscall), to
+// measure speed without their cost (Dante's Inferno: ~366000 sceRtcGetCurrentTick/s).
+static const bool g_sysDiag = !(getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0);
+
+static inline void CallSyscallImpl(MIPSOpcode op, bool diag) {
 	double start = 0.0;  // need to initialize to fix the race condition where coreCollectDebugStats is enabled in the middle of this func.
 	if (coreCollectDebugStats) {
 		start = time_now_d();
@@ -958,14 +961,15 @@ void CallSyscall(MIPSOpcode op) {
 	}
 
 	if (info->func) {
-		const double diagStart = time_now_d();  // TEMPORARY diagnostics
+		const double diagStart = diag ? time_now_d() : 0.0;  // TEMPORARY diagnostics
 		if (op == idleOp)
 			info->func();
 		else if (info->flags != 0)
 			CallSyscallWithFlags(info);
 		else
 			CallSyscallWithoutFlags(info);
-		perf::OnSyscall(info, time_now_d() - diagStart);
+		if (diag)
+			perf::OnSyscall(info, time_now_d() - diagStart);
 	} else {
 		// We haven't incremented the stack yet.
 		RETURN(SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED);
@@ -982,6 +986,15 @@ void CallSyscall(MIPSOpcode op) {
 		_dbg_assert_msg_(total >= 0.0, "Time spent in syscall became negative");
 		hleFlipTime = 0.0;
 		updateSyscallStats(modulenum, funcnum, total);
+	}
+}
+
+void CallSyscall(MIPSOpcode op) {
+	if (g_sysDiag) {
+		PROFILE_THIS_SCOPE("syscall");
+		CallSyscallImpl(op, true);
+	} else {
+		CallSyscallImpl(op, false);
 	}
 }
 

@@ -87,11 +87,17 @@ static unsigned int g_segCalls, g_segWrap, g_segHashed, g_segRewrite;
 static unsigned long long g_segBytes;
 static unsigned int g_inlineCalls;
 static double g_inlineMs;
+static unsigned int g_routeInline, g_routeWorker;
+static unsigned long long g_routeInlineBytes, g_routeWorkerBytes;
+static uint32_t g_stallInlineMax = 512;
 static double g_workMs;
 
 void Configure(bool vulkan) {
 	const char *env = getenv("DAVPSP_GE_THREAD");
 	g_enabled = vulkan && env && strcmp(env, "1") == 0;
+	// DAVPSP_STALLINL=0: every continuation after sceGeListUpdateStallAddr goes to the GE thread.
+	const char *inl = getenv("DAVPSP_STALLINL");
+	g_stallInlineMax = (inl && atoi(inl) == 0) ? 0 : 512;
 	const char *stall = getenv("DAVPSP_STALLASYNC");
 	g_stallAsync = stall ? atoi(stall) : 0;
 	if (g_stallAsync < 0 || g_stallAsync > 2)
@@ -150,6 +156,31 @@ void TakeStallInlineStats(unsigned int *calls, double *ms) {
 	*ms = g_inlineMs;
 	g_inlineCalls = 0;
 	g_inlineMs = 0.0;
+}
+
+uint32_t StallInlineMaxBytes() {
+	return g_stallInlineMax;
+}
+
+void OnStallRoute(bool inlined, uint32_t bytes) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	if (inlined) {
+		g_routeInline++;
+		g_routeInlineBytes += bytes;
+	} else {
+		g_routeWorker++;
+		g_routeWorkerBytes += bytes;
+	}
+}
+
+void TakeStallRouteStats(unsigned int *inlined, unsigned long long *inlineBytes, unsigned int *worker, unsigned long long *workerBytes) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*inlined = g_routeInline;
+	*inlineBytes = g_routeInlineBytes;
+	*worker = g_routeWorker;
+	*workerBytes = g_routeWorkerBytes;
+	g_routeInline = g_routeWorker = 0;
+	g_routeInlineBytes = g_routeWorkerBytes = 0;
 }
 
 void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten) {
@@ -792,6 +823,7 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	// address of the list to the new one. wrapped = the new stall is below the previous one.
 	u32 segStart = 0, segBytes = 0;
 	bool segWrapped = false;
+	bool segKnown = false;  // segBytes is the size released by this update (not the list's first update, not wrapped)
 	if (GeWorker::Enabled() && !GeWorker::OnWorker() && listid >= 0 && listid < DisplayListMaxCount) {
 		const u32 prevStall = g_stallSegLast[listid];
 		const u32 newStall = newstall & 0x0FFFFFFF;
@@ -799,6 +831,9 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		if (prevStall != 0 && newStall > prevStall && Memory::IsValidRange(prevStall, newStall - prevStall)) {
 			segStart = prevStall;
 			segBytes = newStall - prevStall;
+			segKnown = true;
+		} else if (prevStall != 0 && newStall == prevStall) {
+			segKnown = true;
 		}
 		g_stallSegLast[listid] = newStall;
 	}
@@ -846,8 +881,15 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	// DavPSP GE thread: the barrier above left the GE thread idle. The list continuation that follows
 	// (sceGeListUpdateStallAddr -> ProcessDLQueue) runs on the emulation thread, as with the GE thread off: each one is
 	// a few commands, and posting it to the GE thread cost more in wake-up and hand-back than the work (Crisis Core:
-	// ~8500 calls/s, ~40 bytes each, ~540 ms/s waiting at this barrier).
-	runStallInline_ = GeWorker::Enabled() && !GeWorker::OnWorker();
+	// ~8500 calls/s, ~40 bytes each, ~540 ms/s waiting at this barrier). Only small releases run here: a large one
+	// (Dante's Inferno: ~5900 bytes, ~5.5 ms each) goes to the GE thread so it does not load the emulation thread.
+	// Unknown size (first update of a list, wrapped) goes to the GE thread. DAVPSP_STALLINL=0: never inline.
+	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
+		runStallInline_ = segKnown && segBytes <= GeWorker::StallInlineMaxBytes() && GeWorker::StallInlineMaxBytes() != 0;
+		GeWorker::OnStallRoute(runStallInline_, segBytes);  // TEMPORARY diagnostics
+	} else {
+		runStallInline_ = false;
+	}
 	*runList = true;
 	return 0;
 }
