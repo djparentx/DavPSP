@@ -85,6 +85,8 @@ static int g_stallAsync;
 static unsigned int g_stallCalls, g_stallBusy, g_stallPending;
 static unsigned int g_segCalls, g_segWrap, g_segHashed, g_segRewrite;
 static unsigned long long g_segBytes;
+static unsigned int g_inlineCalls;
+static double g_inlineMs;
 static double g_workMs;
 
 void Configure(bool vulkan) {
@@ -134,6 +136,20 @@ void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
 void OnStallRewrite() {
 	std::lock_guard<std::mutex> guard(g_statLock);
 	g_segRewrite++;
+}
+
+void OnStallInline(double ms) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_inlineCalls++;
+	g_inlineMs += ms;
+}
+
+void TakeStallInlineStats(unsigned int *calls, double *ms) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*calls = g_inlineCalls;
+	*ms = g_inlineMs;
+	g_inlineCalls = 0;
+	g_inlineMs = 0.0;
 }
 
 void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten) {
@@ -827,6 +843,11 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 
 	dl.stall = newstall & 0x0FFFFFFF;
 
+	// DavPSP GE thread: the barrier above left the GE thread idle. The list continuation that follows
+	// (sceGeListUpdateStallAddr -> ProcessDLQueue) runs on the emulation thread, as with the GE thread off: each one is
+	// a few commands, and posting it to the GE thread cost more in wake-up and hand-back than the work (Crisis Core:
+	// ~8500 calls/s, ~40 bytes each, ~540 ms/s waiting at this barrier).
+	runStallInline_ = GeWorker::Enabled() && !GeWorker::OnWorker();
 	*runList = true;
 	return 0;
 }
@@ -1069,6 +1090,14 @@ static void RunDLQueueOnGeThread(void *ctx, uint64_t ticks) {
 DLResult GPUCommon::ProcessDLQueue() {
 	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
 		GeWorker::Barrier("ProcessDLQueue");
+		if (runStallInline_) {
+			// Continuation after sceGeListUpdateStallAddr (see UpdateStall): run here, the GE thread is idle.
+			runStallInline_ = false;
+			const double start = time_now_d();
+			const DLResult result = ProcessDLQueueImpl(CoreTiming::GetTicks());
+			GeWorker::OnStallInline((time_now_d() - start) * 1000.0);  // TEMPORARY diagnostics
+			return result;
+		}
 		if (!resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
 			GeWorker::Post(&RunDLQueueOnGeThread, this, CoreTiming::GetTicks());
 			return DLResult::Done;

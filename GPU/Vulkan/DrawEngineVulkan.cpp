@@ -53,7 +53,8 @@ DrawEngineVulkan::DrawEngineVulkan(Draw::DrawContext *draw)
 	: draw_(draw) {
 	decOptions_.expandAllWeightsToFloat = false;
 	decOptions_.expand8BitNormalsToFloat = false;
-	allowHwLines_ = getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 1;
+	// DavPSP: hardware lines are the default; DAVPSP_HWLINES=0 turns them off.
+	allowHwLines_ = !(getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0);
 }
 
 void DrawEngineVulkan::InitDeviceObjects() {

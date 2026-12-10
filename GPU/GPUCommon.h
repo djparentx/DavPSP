@@ -356,6 +356,9 @@ protected:
 	int cyclesExecuted;
 
 	bool resumingFromDebugBreak_ = false;
+	// DavPSP GE thread: the next ProcessDLQueue continues a list after sceGeListUpdateStallAddr and runs on the
+	// emulation thread (set in UpdateStall).
+	bool runStallInline_ = false;
 	bool dumpNextFrame_ = false;
 	bool dumpThisFrame_ = false;
 	bool useFastRunLoop_ = false;

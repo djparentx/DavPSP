@@ -69,6 +69,11 @@ void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pendi
 void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed);
 // GE thread: a hashed segment changed between sceGeListUpdateStallAddr and the GE thread reading it.
 void OnStallRewrite();
+// Diagnostics (stallinl), emulation thread: one list continuation after sceGeListUpdateStallAddr run on the emulation
+// thread instead of the GE thread, taking ms.
+void OnStallInline(double ms);
+// Diagnostics: inline stall continuations and their ms since the last call; then resets.
+void TakeStallInlineStats(unsigned int *calls, double *ms);
 // Diagnostics: stall updates, wrapped, segment bytes, hashed, rewritten since the last call; then resets.
 void TakeStallSegStats(unsigned int *calls, unsigned int *wrapped, unsigned long long *bytes, unsigned int *hashed, unsigned int *rewritten);
 

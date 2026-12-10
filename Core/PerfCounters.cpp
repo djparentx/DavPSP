@@ -272,6 +272,15 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 				segWrap / s, (double)segBytes / segCalls, segHashed / s, segRewrite / s);
 		}
 	}
+	{
+		unsigned int inlineCalls = 0;
+		double inlineMs = 0.0;
+		GeWorker::TakeStallInlineStats(&inlineCalls, &inlineMs);
+		if (inlineCalls) {
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  ms/run=%.3f\n", t, "stallinl", "-", inlineCalls / s, inlineMs / s, "-",
+				inlineMs / inlineCalls);
+		}
+	}
 	if (GeWorker::StallAsyncMode() != 0) {
 		unsigned int stallCalls = 0, stallBusy = 0, stallPending = 0;
 		GeWorker::TakeStallStats(&stallCalls, &stallBusy, &stallPending);
@@ -331,7 +340,7 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# clutskp (DAVPSP_CLUTSKIP=1): count = LOADCLUT commands/s, pct = %% of them that loaded the same data and kept the draw batch (no flush). hwline (DAVPSP_HWLINES=1): hardware-transform line draws/s, vertices/s, device wideLines feature and max line width. gpupass '-' line: dsdiscard = render passes/s whose depth/stencil store is not needed (next pass on the framebuffer clears it), applied = set to don't-care (DAVPSP_DEPTHDISCARD=1).\n");
 			fprintf(detailLog, "# bigdec: flushes/s whose vertex decode took over 5 ms; ms = the slowest one, vertms = its vertex part, decoded and drawn vertices, vertex type, prim. bigtex: ApplyTexture calls/s over 5 ms; ms = the slowest one, its texture size, GE format, max mip level.\n");
 			fprintf(detailLog, "# dsync: count = list enqueues/s, ms = ms/s in sceGeDrawSync+sceGeListSync (mode 0); drawsync/listsync calls/s and ms/s; enq->sync = avg ms from the last enqueue to a waiting sync; sync->enq = avg ms from a sync returning to the next enqueue; lists = distinct list addresses; reuse/s = enqueues at the address of the list just synced.\n");
-			fprintf(detailLog, "# stallsg (GE thread on): count = sceGeListUpdateStallAddr/s, wrap/s = new stall below the list's previous one, avgbytes = released segment size, hashed/s and rewrite/s = segments the CPU changed before the GE thread read them (DAVPSP_STALLASYNC=1 or 2). diag log own%%/oth%%: CPU of this process / of everything else, %% of one core.\n");
+			fprintf(detailLog, "# stallsg (GE thread on): count = sceGeListUpdateStallAddr/s, wrap/s = new stall below the list's previous one, avgbytes = released segment size, hashed/s and rewrite/s = segments the CPU changed before the GE thread read them (DAVPSP_STALLASYNC=1 or 2). stallinl (GE thread on): count = list continuations after sceGeListUpdateStallAddr run on the emulation thread per second, ms = their ms/s, ms per run. diag log own%%/oth%%: CPU of this process / of everything else, %% of one core.\n");
 			fprintf(detailLog, "%7s %-6s %4s %9s %9s %6s  %s\n", "time_s", "kind", "rank", "count", "ms", "pct", "name");
 		}
 	}
@@ -1642,7 +1651,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), EnvInt("DAVPSP_HWLINES"), EnvInt("DAVPSP_DEPTHDISCARD"));
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"));
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
