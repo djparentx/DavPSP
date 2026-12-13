@@ -38,6 +38,7 @@
 
 #include "Core/HLE/sceKernel.h"
 #include "Core/HLE/sceRtc.h"
+#include "Core/PerfCounters.h"
 
 #ifdef HAVE_LIBNX
 // I guess that works...
@@ -275,14 +276,45 @@ static u32 sceRtcGetTickResolution()
 	return hleLogDebug(Log::sceRtc, 1000000);
 }
 
+// DavPSP: DAVPSP_RTCSPIN (cap in microseconds, default 20, 0 = off). A game polling the clock in a tight loop (same
+// caller, under RTC_SPIN_GAP_CYCLES between one call's return and the next call) only waits in PSP time for a deadline or
+// an event: Dante's Inferno paces its frames this way (~180,000 calls/s). From the RTC_SPIN_STREAK-th such call on, each
+// call first idles to the next CoreTiming event, at most the cap, the way the kernel idle thread does, then reads the
+// clock. Events still happen at their times and in order; the value read can be up to the cap later than the plain loop
+// would have seen it.
+static const int g_rtcSpinCapUs = [] {
+	const char *e = getenv("DAVPSP_RTCSPIN");
+	const int v = e ? atoi(e) : 20;
+	return v < 0 ? 0 : v;
+}();
+static constexpr u64 RTC_SPIN_GAP_CYCLES = 3000;
+static constexpr int RTC_SPIN_STREAK = 4;
+static u32 g_rtcSpinLastRa = 0;
+static u64 g_rtcSpinLastTicks = 0;
+static int g_rtcSpinStreak = 0;
+
 static u32 sceRtcGetCurrentTick(u32 tickPtr)
 {
 	VERBOSE_LOG(Log::sceRtc, "sceRtcGetCurrentTick(%08x)", tickPtr);
+
+	const u32 ra = currentMIPS->r[MIPS_REG_RA];
+	const u64 now = CoreTiming::GetTicks();
+	const int64_t gap = (ra == g_rtcSpinLastRa && now >= g_rtcSpinLastTicks) ? (int64_t)(now - g_rtcSpinLastTicks) : -1;
+	const bool tight = gap >= 0 && gap < (int64_t)RTC_SPIN_GAP_CYCLES;
+	g_rtcSpinStreak = tight ? g_rtcSpinStreak + 1 : 0;
+	g_rtcSpinLastRa = ra;
+	int64_t idled = 0;
+	if (g_rtcSpinCapUs != 0 && g_rtcSpinStreak >= RTC_SPIN_STREAK) {
+		CoreTiming::Idle((int)usToCycles((s64)g_rtcSpinCapUs));
+		idled = (int64_t)(CoreTiming::GetTicks() - now);
+	}
+	perf::OnRtcTick(ra, idled > 0, idled, gap);  // TEMPORARY diagnostics
 
 	u64 curTick = __RtcGetCurrentTick();
 	if (Memory::IsValidAddress(tickPtr))
 		Memory::Write_U64(curTick, tickPtr);
 	hleEatCycles(300);
+	g_rtcSpinLastTicks = CoreTiming::GetTicks();
 	hleReSchedule("rtc current tick");
 	return hleNoLog(0);
 }

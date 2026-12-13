@@ -24,6 +24,7 @@
 
 #include "Common/StringUtils.h"
 #include "Common/MachineContext.h"
+#include "Core/PerfCounters.h"
 
 #if PPSSPP_ARCH(AMD64) || PPSSPP_ARCH(X86)
 #include "Common/x64Analyzer.h"
@@ -111,6 +112,9 @@ static bool DisassembleNativeAt(const uint8_t *codePtr, int instructionSize, std
 }
 
 bool HandleFault(uintptr_t hostAddress, void *ctx) {
+	// DavPSP TEMPORARY diagnostics (DAVPSP_OVLPROBE): a write into a page the probe protected. Any thread, before the JIT lock.
+	if (perf::OnOvlFault(hostAddress))
+		return true;
 	if (inCrashHandler)
 		return false;
 	inCrashHandler = true;

@@ -669,6 +669,7 @@ void GPUCommon::ResetMatrices() {
 }
 
 u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList) {
+	perf::OnOvlDisarm();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE)
 	GeWorker::Barrier("EnqueueList");  // DavPSP GE thread
 	if (perf::hazardOn)
 		perf::OnHazardCheck();  // TEMPORARY diagnostics
@@ -815,6 +816,7 @@ u32 GPUCommon::DequeueList(int listid) {
 }
 
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
+	perf::OnOvlDisarm();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE)
 	// DavPSP GE thread, DAVPSP_STALLASYNC=1 or 2 only: no barrier. The new stall address is set on the GE thread, which
 	// then continues the list, so the emulation thread does not wait for the list to reach the old stall (Crisis Core:
 	// ~8300 calls/s, ~540 ms/s of waiting). Mode 1 crashed Crisis Core ~6 s in. Mode 2 also runs the GE interrupts the
@@ -1264,7 +1266,7 @@ DLResult GPUCommon::ProcessDLQueueImpl(u64 ticks) {
 			FinishDeferredAtStall();  // DavPSP: DAVPSP_STALLDECODE (Vulkan)
 		else
 			FinishDeferred();
-		if (perf::hazardOn && list.pc > hazardStartPc)
+		if (perf::geReadTrackOn && list.pc > hazardStartPc)
 			perf::OnHazardRead(perf::HZ_LIST, hazardStartPc, list.pc - hazardStartPc);  // TEMPORARY diagnostics
 		if (debugRecording_)
 			recorder_.NotifyCPU();

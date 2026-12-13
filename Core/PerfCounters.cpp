@@ -38,6 +38,7 @@
 #include <map>
 #include <tuple>
 #include <unistd.h>
+#include <sys/mman.h>
 #define DAVPSP_HOTPC_SUPPORTED 1
 #endif
 
@@ -342,6 +343,8 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
+			fprintf(detailLog, "# ovl (DAVPSP_OVLPROBE=1): windows from sceGeDrawSync (mode 0, GE finished) to the next sceGeListEnQueue/UpdateStallAddr, with the pages the GE read write-protected. count = windows/s, ms = avg window length, pct = %% of windows the CPU wrote into that type before the window ended, type (any = first of all types), safe = avg ms before the first write (window length if none), first = avg ms to the first write when there was one, pages = avg pages protected. '=' line: windows/s, ms to protect, runs = mprotect runs, faults = writes caught per window, histogram of 'any' safe ms over the interval.\n");
+			fprintf(detailLog, "# rtcspin (sceRtcGetCurrentTick): top 4 callers: count = calls/s, pct = %% of all calls, caller (return address), spin/s = calls that idled to the next event (DAVPSP_RTCSPIN, cap in us, default 20, 0 = off), gapcyc = avg PSP cycles from its previous call returning to this call (spin needs 4 in a row under 3000). '=' line: calls/s, pct = %% of calls that idled, idled_psp_ms/s = PSP time skipped per second. Guest code of the top callers and hot functions: /opt/davpsp/davpsp_guest.txt (written once, at 20 s).\n");
 			fprintf(detailLog, "# hazard (DAVPSP_HAZARD=1): PSP memory the GE read since the last sceGeListEnQueue, re-hashed there. count = ranges checked/s, pct = %% of them the CPU changed after the GE read them, type, changed/s, vram/s = changed ranges in VRAM, kb/s checked, chkb/s changed. '=' line: checks/s, ms/s re-hashing (emulation thread), readms/s hashing at read time (GE thread), dropped/s = ranges not tracked (table full). list = linear span from where a run started to where it stopped.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16, the last one kept for the GE thread), threads that found no free slot (not profiled), then slot=thread name.\n");
@@ -727,6 +730,8 @@ static void WriteLibcCallers(FILE *f, double t, const char *kind, const uintptr_
 	}
 }
 
+static void DumpGuest(const std::vector<std::pair<uint32_t, unsigned int>> &hot);
+
 // Groups the samples of the last interval by guest function and writes the top ones.
 static void WriteHotPc(FILE *f, double t) {
 	if (!hotPcEnabled)
@@ -747,6 +752,12 @@ static void WriteHotPc(FILE *f, double t) {
 	std::map<std::tuple<int, std::string, uintptr_t, bool>, unsigned int> byNative;
 	static std::map<std::string, uintptr_t> modulesSeen;
 	JitBlockCache *blocks = MIPSComp::jit ? MIPSComp::jit->GetBlockCache() : nullptr;
+	struct BlockRange {
+		uintptr_t start, end;
+		u32 addr;
+	};
+	std::vector<BlockRange> blockRanges;
+	bool blockRangesBuilt = false;
 	for (const auto &it : byHost) {
 		samples += it.second;
 		const u8 *ptr = (const u8 *)it.first.first;
@@ -788,7 +799,30 @@ static void WriteHotPc(FILE *f, double t) {
 		if (cached != guestCache.end()) {
 			addr = cached->second;
 		} else {
-			addr = blocks->GetAddressFromBlockPtr(ptr);
+			// One sorted table of the live blocks' code ranges per interval, binary-searched per sample.
+			// GetAddressFromBlockPtr scans every block per lookup (24% of MC3's emulation thread samples).
+			if (!blockRangesBuilt) {
+				blockRangesBuilt = true;
+				const int n = blocks->GetNumBlocks();
+				blockRanges.reserve(n);
+				for (int i = 0; i < n; i++) {
+					const JitBlock *b = blocks->GetBlock(i);
+					if (b->invalid || !b->checkedEntry || !b->normalEntry)
+						continue;
+					blockRanges.push_back({ (uintptr_t)b->checkedEntry, (uintptr_t)(b->normalEntry + b->codeSize), b->originalAddress });
+				}
+				std::sort(blockRanges.begin(), blockRanges.end(), [](const BlockRange &a, const BlockRange &b) { return a.start < b.start; });
+			}
+			const uintptr_t v = it.first.first;
+			auto br = std::upper_bound(blockRanges.begin(), blockRanges.end(), v, [](uintptr_t x, const BlockRange &r) { return x < r.start; });
+			addr = 0;
+			for (int back = 0; back < 8 && br != blockRanges.begin(); back++) {
+				--br;
+				if (v < br->end) {
+					addr = br->addr;
+					break;
+				}
+			}
 			guestCache[it.first.first] = addr;
 		}
 		if (addr == 0 || addr == (u32)-1) {
@@ -811,6 +845,11 @@ static void WriteHotPc(FILE *f, double t) {
 		std::string name = g_symbolMap ? g_symbolMap->GetLabelString(sorted[i].first) : std::string();
 		fprintf(f, "%7.1f %-6s %4d %9u %9s %6.1f  %08x %s\n", t, "hotpc", i + 1, sorted[i].second, "-",
 			sorted[i].second * 100.0 / samples, sorted[i].first, name.c_str());
+	}
+	static bool guestDumped = false;
+	if (!guestDumped && t >= 20.0) {
+		guestDumped = true;
+		DumpGuest(sorted);
 	}
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", jitOther, "-", jitOther * 100.0 / samples, "jit dispatcher/stubs");
 	fprintf(f, "%7.1f %-6s %4s %9u %9s %6.1f  %s\n", t, "hotpc", "-", native, "-", native * 100.0 / samples, "native (HLE, GPU, other C++)");
@@ -1187,6 +1226,288 @@ static HazardTally hzTally[HZ_COUNT];
 static unsigned int hzChecks, hzDropped;
 static double hzReadMs, hzCheckMs;
 
+// ---- DAVPSP_OVLPROBE ----
+// Page index: PSP RAM 0x08000000-0x09FFFFFF (8192 pages), then VRAM 0x04000000-0x041FFFFF (512 pages; its mirrors fold
+// onto it). Every page is mapped in several views (cached, uncached, kernel; VRAM also its 4 mirrors), all protected.
+const bool ovlProbeOn = [] { const char *e = getenv("DAVPSP_OVLPROBE"); return e && atoi(e) != 0 && sysconf(_SC_PAGESIZE) == 4096; }();
+const bool geReadTrackOn = hazardOn || ovlProbeOn;
+static constexpr int OVL_RAM_PAGES = 0x02000000 >> 12;
+static constexpr int OVL_VRAM_PAGES = 0x00200000 >> 12;
+static constexpr int OVL_PAGES = OVL_RAM_PAGES + OVL_VRAM_PAGES;
+static constexpr int OVL_WORDS = OVL_PAGES / 32;
+static uint32_t ovlAccum[HZ_COUNT][OVL_WORDS];      // pages the GE read since the last arm (hzLock)
+static uint32_t ovlArmedType[HZ_COUNT][OVL_WORDS];  // per type, this window (written only while nothing is protected)
+static std::atomic<uint32_t> ovlUnion[OVL_WORDS];   // protected this window; bits stay set until the next arm
+static std::atomic<bool> ovlArmed{ false };
+static std::atomic<int64_t> ovlFirstUs[HZ_COUNT];   // first write per type, us after arming, -1 = none
+static std::atomic<unsigned int> ovlFaults{ 0 };
+static double ovlArmTime;
+static int ovlArmPages[HZ_COUNT + 1];
+static int ovlArmRuns;
+static double ovlArmMs;
+struct OvlTally {
+	unsigned int windows;
+	double windowMs, armMs, runs, faults;
+	unsigned int written[HZ_COUNT + 1];
+	double firstMs[HZ_COUNT + 1], safeMs[HZ_COUNT + 1], pages[HZ_COUNT + 1];
+	unsigned int hist[5];  // "any" safe ms: <1, 1-5, 5-10, 10-20, >=20
+};
+static OvlTally ovlTally;  // emulation thread
+
+static inline double OvlNow() {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+static inline int OvlPageIndex(uint32_t addr) {
+	addr &= 0x3FFFFFFF;
+	if (addr >= 0x08000000 && addr < 0x0A000000)
+		return (int)((addr - 0x08000000) >> 12);
+	if (addr >= 0x04000000 && addr < 0x04800000)
+		return OVL_RAM_PAGES + (int)((addr & 0x001FFFFF) >> 12);
+	return -1;
+}
+
+static void OvlMarkLocked(int type, uint32_t addr, uint32_t size) {
+	const uint32_t end = addr + size;
+	for (uint32_t a = addr & ~0xFFFu; a < end; a += 0x1000) {
+		const int idx = OvlPageIndex(a);
+		if (idx >= 0)
+			ovlAccum[type][idx >> 5] |= 1u << (idx & 31);
+	}
+}
+
+// Pages [first, first + count) in every view: read-only (protect) or read-write. A run never crosses RAM/VRAM.
+static void OvlProtectRun(int first, int count, bool protect) {
+	const int prot = protect ? PROT_READ : (PROT_READ | PROT_WRITE);
+	const size_t len = (size_t)count << 12;
+	if (first < OVL_RAM_PAGES) {
+		static const uintptr_t views[] = { 0x00000000, 0x40000000, 0x80000000, 0xC0000000 };
+		const uintptr_t off = 0x08000000 + ((uintptr_t)first << 12);
+		for (uintptr_t v : views)
+			mprotect(Memory::base + v + off, len, prot);
+	} else {
+		static const uintptr_t views[] = { 0x04000000, 0x04200000, 0x04400000, 0x04600000, 0x44000000, 0x44200000, 0x44400000, 0x44600000 };
+		const uintptr_t off = (uintptr_t)(first - OVL_RAM_PAGES) << 12;
+		for (uintptr_t v : views)
+			mprotect(Memory::base + v + off, len, prot);
+	}
+}
+
+// Protects or unprotects every page set in ovlUnion, as runs. Returns the number of runs.
+static int OvlProtectUnion(bool protect) {
+	int runs = 0, runStart = -1;
+	for (int i = 0; i <= OVL_PAGES; i++) {
+		const bool set = i < OVL_PAGES && (ovlUnion[i >> 5].load(std::memory_order_relaxed) & (1u << (i & 31))) != 0;
+		const bool boundary = i == OVL_RAM_PAGES;
+		if (runStart >= 0 && (!set || boundary)) {
+			OvlProtectRun(runStart, i - runStart, protect);
+			runs++;
+			runStart = -1;
+		}
+		if (set && runStart < 0)
+			runStart = i;
+	}
+	return runs;
+}
+
+bool OnOvlFault(uintptr_t hostAddress) {
+	if (!ovlProbeOn || !Memory::base)
+		return false;
+	const uintptr_t b = (uintptr_t)Memory::base;
+	if (hostAddress < b || hostAddress - b >= 0x100000000ULL)
+		return false;
+	const int idx = OvlPageIndex((uint32_t)(hostAddress - b));
+	if (idx < 0)
+		return false;
+	const uint32_t bit = 1u << (idx & 31);
+	if (!(ovlUnion[idx >> 5].load(std::memory_order_acquire) & bit))
+		return false;
+	if (ovlArmed.load(std::memory_order_acquire)) {
+		const int64_t us = (int64_t)((OvlNow() - ovlArmTime) * 1e6);
+		for (int t = 0; t < HZ_COUNT; t++) {
+			if (ovlArmedType[t][idx >> 5] & bit) {
+				int64_t expected = -1;
+				ovlFirstUs[t].compare_exchange_strong(expected, us);
+			}
+		}
+		ovlFaults.fetch_add(1, std::memory_order_relaxed);
+	}
+	OvlProtectRun(idx, 1, false);
+	return true;
+}
+
+void OnOvlDisarm() {
+	if (!ovlProbeOn || !ovlArmed.load(std::memory_order_acquire))
+		return;
+	const double end = OvlNow();
+	OvlProtectUnion(false);
+	ovlArmed.store(false, std::memory_order_release);
+	const double windowMs = (end - ovlArmTime) * 1000.0;
+	OvlTally &k = ovlTally;
+	k.windows++;
+	k.windowMs += windowMs;
+	k.armMs += ovlArmMs;
+	k.runs += ovlArmRuns;
+	k.faults += ovlFaults.load(std::memory_order_relaxed);
+	int64_t anyUs = -1;
+	for (int t = 0; t <= HZ_COUNT; t++) {
+		int64_t us;
+		if (t < HZ_COUNT) {
+			us = ovlArmPages[t] ? ovlFirstUs[t].load(std::memory_order_relaxed) : -1;
+			if (us >= 0 && (anyUs < 0 || us < anyUs))
+				anyUs = us;
+		} else {
+			us = anyUs;
+		}
+		k.pages[t] += ovlArmPages[t];
+		const double firstMs = us >= 0 ? us / 1000.0 : windowMs;
+		const double safeMs = std::min(firstMs, windowMs);
+		if (us >= 0 && us / 1000.0 < windowMs) {
+			k.written[t]++;
+			k.firstMs[t] += firstMs;
+		}
+		k.safeMs[t] += safeMs;
+		if (t == HZ_COUNT)
+			k.hist[safeMs < 1.0 ? 0 : safeMs < 5.0 ? 1 : safeMs < 10.0 ? 2 : safeMs < 20.0 ? 3 : 4]++;
+	}
+}
+
+void OnOvlArm() {
+	if (!ovlProbeOn)
+		return;
+	OnOvlDisarm();  // a window not ended by an enqueue ends at the next sync
+	const double start = OvlNow();
+	{
+		std::lock_guard<std::mutex> guard(hzLock);
+		memcpy(ovlArmedType, ovlAccum, sizeof(ovlAccum));
+		memset(ovlAccum, 0, sizeof(ovlAccum));
+	}
+	int total = 0;
+	for (int t = 0; t < HZ_COUNT; t++)
+		ovlArmPages[t] = 0;
+	for (int w = 0; w < OVL_WORDS; w++) {
+		uint32_t u = 0;
+		for (int t = 0; t < HZ_COUNT; t++) {
+			u |= ovlArmedType[t][w];
+			ovlArmPages[t] += __builtin_popcount(ovlArmedType[t][w]);
+		}
+		ovlUnion[w].store(u, std::memory_order_relaxed);
+		total += __builtin_popcount(u);
+	}
+	ovlArmPages[HZ_COUNT] = total;
+	if (total == 0)
+		return;
+	for (int t = 0; t < HZ_COUNT; t++)
+		ovlFirstUs[t].store(-1, std::memory_order_relaxed);
+	ovlFaults.store(0, std::memory_order_relaxed);
+	ovlArmTime = start;
+	ovlArmed.store(true, std::memory_order_release);
+	ovlArmRuns = OvlProtectUnion(true);
+	ovlArmMs = (OvlNow() - start) * 1000.0;
+}
+
+static void WriteOvl(FILE *f, double t, double s) {
+	if (!ovlProbeOn)
+		return;
+	static const char *const names[HZ_COUNT + 1] = { "verts", "texture", "clut", "list", "any" };
+	OvlTally &k = ovlTally;
+	const double w = k.windows ? (double)k.windows : 1.0;
+	for (int i = 0; i <= HZ_COUNT; i++) {
+		fprintf(f, "%7.1f %-6s %4s %9.1f %9.2f %6.1f  %-8s safe=%.2fms first=%.2fms pages=%.0f\n", t, "ovl", "-", k.windows / s,
+			k.windowMs / w, k.windows ? k.written[i] * 100.0 / k.windows : 0.0, names[i], k.safeMs[i] / w,
+			k.written[i] ? k.firstMs[i] / k.written[i] : 0.0, k.pages[i] / w);
+	}
+	fprintf(f, "%7.1f %-6s %4s %9.1f %9.3f %6s  %-8s runs=%.0f faults=%.0f safe<1ms=%u 1-5=%u 5-10=%u 10-20=%u >=20=%u\n", t, "ovl", "=",
+		k.windows / s, k.armMs / w, "-", "arm", k.runs / w, k.faults / w, k.hist[0], k.hist[1], k.hist[2], k.hist[3], k.hist[4]);
+	k = OvlTally{};
+}
+
+// ---- DAVPSP_RTCSPIN statistics (emulation thread) ----
+struct RtcCaller {
+	unsigned int calls, spins, gaps;
+	int64_t gapSum;
+};
+static std::unordered_map<uint32_t, RtcCaller> rtcCallers;       // this interval
+static std::unordered_map<uint32_t, unsigned int> rtcCallersRun;  // whole run, for the guest dump
+static unsigned int rtcCalls, rtcSpins;
+static int64_t rtcIdled;
+
+void OnRtcTick(uint32_t ra, bool spin, int64_t idledCycles, int64_t gapCycles) {
+	RtcCaller &c = rtcCallers[ra];
+	c.calls++;
+	if (gapCycles >= 0) {
+		c.gaps++;
+		c.gapSum += gapCycles;
+	}
+	rtcCalls++;
+	rtcCallersRun[ra]++;
+	if (spin) {
+		c.spins++;
+		rtcSpins++;
+		rtcIdled += idledCycles;
+	}
+}
+
+static void WriteRtc(FILE *f, double t, double s) {
+	if (!rtcCalls)
+		return;
+	std::vector<std::pair<uint32_t, RtcCaller>> sorted(rtcCallers.begin(), rtcCallers.end());
+	std::sort(sorted.begin(), sorted.end(), [](const auto &a, const auto &b) { return a.second.calls > b.second.calls; });
+	for (int i = 0; i < (int)sorted.size() && i < 4; i++) {
+		const RtcCaller &c = sorted[i].second;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %08x spin/s=%.0f gapcyc=%.0f\n", t, "rtcspin", i + 1, c.calls / s, "-",
+			c.calls * 100.0 / rtcCalls, sorted[i].first, c.spins / s, c.gaps ? (double)c.gapSum / c.gaps : -1.0);
+	}
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  %-8s idled_psp_ms/s=%.2f\n", t, "rtcspin", "=", rtcCalls / s, 0.0,
+		rtcSpins * 100.0 / rtcCalls, "calls", (double)cyclesToUs(rtcIdled) / 1000.0 / s);
+	rtcCallers.clear();
+	rtcCalls = rtcSpins = 0;
+	rtcIdled = 0;
+}
+
+// Once per run (first interval at or after 20 s): disassembly of the top clock callers and the top hot guest functions.
+static constexpr const char *GUEST_DUMP_PATH = "/opt/davpsp/davpsp_guest.txt";
+static void DumpGuestRange(FILE *g, const char *what, u32 start, int count, u32 mark) {
+	const std::string label = g_symbolMap ? g_symbolMap->GetLabelString(start) : std::string();
+	fprintf(g, "# %s: %08x %s\n", what, start, label.c_str());
+	for (int i = 0; i < count; i++) {
+		const u32 pc = start + i * 4;
+		if (!Memory::IsValidAddress(pc))
+			break;
+		const MIPSOpcode op = Memory::Read_Instruction(pc, true);
+		char buf[128];
+		MIPSDisAsm(op, pc, buf, sizeof(buf), true);
+		fprintf(g, "%c %08x  %08x  %s\n", pc == mark ? '>' : ' ', pc, op.encoding, buf);
+	}
+	fprintf(g, "\n");
+}
+
+static void DumpGuest(const std::vector<std::pair<uint32_t, unsigned int>> &hot) {
+	FILE *g = fopen(GUEST_DUMP_PATH, "w");
+	if (!g)
+		return;
+	std::vector<std::pair<uint32_t, unsigned int>> callers(rtcCallersRun.begin(), rtcCallersRun.end());
+	std::sort(callers.begin(), callers.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	for (int i = 0; i < (int)callers.size() && i < 2; i++) {
+		const u32 ra = callers[i].first;
+		u32 start = g_symbolMap ? g_symbolMap->GetFunctionStart(ra - 8) : (u32)-1;
+		if (start == (u32)-1 || ra - start > 0x400)
+			start = (ra - 0x100) & ~3u;
+		const int count = std::min(160, (int)((ra + 0x40 - start) / 4));
+		char what[64];
+		snprintf(what, sizeof(what), "sceRtcGetCurrentTick caller %d (%u calls, jal at %08x)", i + 1, callers[i].second, ra - 8);
+		DumpGuestRange(g, what, start, count, ra - 8);
+	}
+	for (int i = 0; i < (int)hot.size() && i < 3; i++) {
+		char what[64];
+		snprintf(what, sizeof(what), "hotpc %d (%u samples)", i + 1, hot[i].second);
+		DumpGuestRange(g, what, hot[i].first, 96, (u32)-1);
+	}
+	fclose(g);
+}
+
 void OnHazardRead(int type, uint32_t addr, uint32_t size) {
 	if (type < 0 || type >= HZ_COUNT)
 		return;
@@ -1195,6 +1516,12 @@ void OnHazardRead(int type, uint32_t addr, uint32_t size) {
 		size = HZ_MAX_BYTES;
 	size = Memory::ClampValidSizeAt(addr, size);
 	if (!size)
+		return;
+	if (ovlProbeOn) {
+		std::lock_guard<std::mutex> guard(hzLock);
+		OvlMarkLocked(type, addr, size);
+	}
+	if (!hazardOn)
 		return;
 	const double start = time_now_d();
 	const uint64_t hash = XXH3_64bits(Memory::GetPointerUnchecked(addr), size);
@@ -1789,7 +2116,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d hazard=%d stalldecode=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d hazard=%d stalldecode=%d rtcspin=%d ovlprobe=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
@@ -1797,7 +2124,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, hazardOn ? 1 : 0, EnvInt("DAVPSP_STALLDECODE"));
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, hazardOn ? 1 : 0, EnvInt("DAVPSP_STALLDECODE"), getenv("DAVPSP_RTCSPIN") ? atoi(getenv("DAVPSP_RTCSPIN")) : 20, ovlProbeOn ? 1 : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -1859,6 +2186,8 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteHleAndInterp(f, t, secs);
 		WriteGeStats(f, t, secs);
 		WriteHazard(f, t, secs);
+		WriteOvl(f, t, secs);
+		WriteRtc(f, t, secs);
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);

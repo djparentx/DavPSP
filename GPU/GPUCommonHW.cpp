@@ -1860,6 +1860,8 @@ u32 GPUCommonHW::DrawSync(int mode) {
 	}
 	GeWorker::Barrier("DrawSync");
 	drawEngineCommon_->FlushQueuedDepth();
+	if (mode == 0)
+		perf::OnOvlArm();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE): the GE has finished everything queued
 	return GPUCommon::DrawSync(mode);
 }
 

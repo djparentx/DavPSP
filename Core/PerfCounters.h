@@ -156,6 +156,19 @@ enum HazardType { HZ_VERT, HZ_TEX, HZ_CLUT, HZ_LIST, HZ_COUNT };
 extern const bool hazardOn;
 void OnHazardRead(int type, uint32_t addr, uint32_t size);
 void OnHazardCheck();
+// DAVPSP_OVLPROBE=1 (read once, default off, 4 KB host pages only): after each sceGeDrawSync (mode 0) the GE has finished,
+// the PSP pages the GE read since the last one are write-protected until the next sceGeListEnQueue/UpdateStallAddr; the
+// first CPU write into them, per type, is timed (ovl lines): how long the CPU runs before touching memory the GE read,
+// i.e. how much GE work could run alongside it. Pages are unprotected on their first write. Behaviour is unchanged.
+extern const bool ovlProbeOn;
+extern const bool geReadTrackOn;  // hazardOn || ovlProbeOn: the GE read hooks record ranges
+void OnOvlArm();
+void OnOvlDisarm();
+// Fault handler (any thread, signal context): true = a probe page, now writable again; retry the access.
+bool OnOvlFault(uintptr_t hostAddress);
+// DAVPSP_RTCSPIN (sceRtcGetCurrentTick): one call; ra = caller, spin = idled to the next event, idledCycles = cycles idled,
+// gapCycles = PSP cycles since the same caller's previous call returned (-1 = previous call from another caller).
+void OnRtcTick(uint32_t ra, bool spin, int64_t idledCycles, int64_t gapCycles);
 
 // GE thread estimate: display list processing (GPUCommon::ProcessDLQueue) and CPU waits on the GE
 // (sceGeDrawSync / sceGeListSync). A model replays them as if the GE ran on its own core.
