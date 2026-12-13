@@ -36,6 +36,7 @@
 #include <dlfcn.h>
 #include <elf.h>
 #include <map>
+#include <thread>
 #include <tuple>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -64,6 +65,9 @@
 #include "Core/System.h"
 #include "GPU/GPU.h"
 #include "GPU/GeWorker.h"
+#include "GPU/GPUCommon.h"
+#include "Core/HLE/sceKernelThread.h"
+#include "Common/Thread/ThreadUtil.h"
 #include "GPU/ge_constants.h"
 #include "ext/xxhash.h"
 #include "GPU/Debugger/GECommandTable.h"
@@ -353,6 +357,8 @@ static FILE *DetailLog() {
 			fprintf(detailLog, "# ovl (DAVPSP_OVLPROBE=1): windows from sceGeDrawSync (mode 0, GE finished) to the next sceGeListEnQueue/UpdateStallAddr, with the pages the GE read write-protected. count = windows/s, ms = avg window length, pct = %% of windows the CPU wrote into that type before the window ended, type (any = first of all types), safe = avg ms before the first write (window length if none), first = avg ms to the first write when there was one, pages = avg pages protected. '=' line: windows/s, ms to protect, runs = mprotect runs, faults = writes caught per window, histogram of 'any' safe ms over the interval.\n");
 			fprintf(detailLog, "# jit: '=' line: count = blocks compiled/s, ms = ms/s in the JIT compiler, pct = %% of compiles of an address already compiled this run, addrs/s = distinct addresses, blocks_run = distinct addresses compiled this run. jitadr: top 6 compiled addresses this interval (count/s, run = times compiled this run, function). jitinv: top 6 InvalidateICache callers by blocks destroyed (count = calls/s, blocks/s, native caller). fasttrig in the config line = DAVPSP_FASTTRIG.\n");
 			fprintf(detailLog, "# ovlsim (DAVPSP_OVLPROBE=1): overlap model per window: count = windows/s, ms = avg sceGeDrawSync wait (call to GE finished), pct = %% of that wait the model saves, delay = avg ms the CPU would wait for the GE to pass a page it writes, saved = avg ms saved per frame, waits = writes that had to wait, writes = pages first-written in the window, histogram of saved ms. Uses the GE read times of the serial run (GE thread not slowed by the CPU running alongside).\n");
+			fprintf(detailLog, "# overlap (DAVPSP_OVERLAP=1): count = sceGeDrawSync (mode 0)/s, ms = ms/s CPU writes waited for the GE thread, pct = %% of syncs that returned early, scan = avg ms scanning per sync, arm = avg ms protecting, pages/runs per early sync, waits/s = CPU writes that waited, gewrites/s = GE thread writes to protected pages, rel_busy/s = windows a GE call ended with the GE still busy, rel = avg ms to release, then syncs that did not return early: idle/s = GE already done, nolists/s, and abort counts by reason.\n");
+			fprintf(detailLog, "# hang: with no frame for 2 s, /opt/davpsp/davpsp_hang.txt (last 64 syscalls with arguments and results, syscall counts over the last 2 s, GE lists, GE thread).\n");
 			fprintf(detailLog, "# crash: a signal nobody handles (SIGSEGV/SIGBUS not handled by the fault handler, SIGILL, SIGABRT, SIGTRAP, SIGFPE) writes /opt/davpsp/davpsp_crash.txt: signal, address, thread, registers, frame-pointer backtrace with names, guest PC when in JIT code.\n");
 			fprintf(detailLog, "# rtcspin (sceRtcGetCurrentTick): top 4 callers: count = calls/s, pct = %% of all calls, caller (return address), spin/s = calls that idled to the next event (DAVPSP_RTCSPIN, cap in us, default 20, 0 = off), gapcyc = avg PSP cycles from its previous call returning to this call (spin needs 4 in a row under 3000). '=' line: calls/s, pct = %% of calls that idled, idled_psp_ms/s = PSP time skipped per second. Guest code of the top callers and hot functions: /opt/davpsp/davpsp_guest.txt (written once, at 20 s).\n");
 			fprintf(detailLog, "# hazard (DAVPSP_HAZARD=1): PSP memory the GE read since the last sceGeListEnQueue, re-hashed there. count = ranges checked/s, pct = %% of them the CPU changed after the GE read them, type, changed/s, vram/s = changed ranges in VRAM, kb/s checked, chkb/s changed. '=' line: checks/s, ms/s re-hashing (emulation thread), readms/s hashing at read time (GE thread), dropped/s = ranges not tracked (table full). list = linear span from where a run started to where it stopped.\n");
@@ -1557,6 +1563,72 @@ static void WriteCrashReport(int sig, void *infoPtr, void *ctxPtr) {
 	fclose(c);
 }
 
+// ---- Hang report ----
+struct SyscallTrace {
+	double t;
+	const char *name;
+	uint32_t a0, a1, a2, v0, pc;
+};
+static constexpr int TRACE_SIZE = 4096;
+static SyscallTrace traceRing[TRACE_SIZE];
+static std::atomic<uint32_t> traceNext{ 0 };
+static std::atomic<int64_t> lastFlipUs{ 0 };
+static constexpr const char *HANG_PATH = "/opt/davpsp/davpsp_hang.txt";
+
+void OnSyscallTrace(const char *name, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t v0, uint32_t pc) {
+	const uint32_t i = traceNext.load(std::memory_order_relaxed);
+	traceRing[i % TRACE_SIZE] = SyscallTrace{ time_now_d(), name, a0, a1, a2, v0, pc };
+	traceNext.store(i + 1, std::memory_order_release);
+}
+
+static void WriteHangReport(double sinceFlip) {
+	FILE *h = fopen(HANG_PATH, "w");
+	if (!h)
+		return;
+	const double now = time_now_d();
+	fprintf(h, "no frame for %.1f s\n", sinceFlip);
+	if (currentMIPS)
+		fprintf(h, "guest pc %08x ra %08x thread %d\n", currentMIPS->pc, currentMIPS->r[MIPS_REG_RA], __KernelGetCurThread());
+	fprintf(h, "GE thread: enabled %d busy %d deferred %d stallasync %d overlap %d\n", GeWorker::Enabled() ? 1 : 0, GeWorker::IsBusy() ? 1 : 0,
+		GeWorker::HasDeferred() ? 1 : 0, GeWorker::StallAsyncMode(), GeWorker::OverlapEnabled() ? 1 : 0);
+	if (gpu)
+		gpu->DebugDumpLists(h);
+	const uint32_t n = traceNext.load(std::memory_order_acquire);
+	const uint32_t have = std::min<uint32_t>(n, TRACE_SIZE);
+	std::map<std::string, unsigned int> counts;
+	for (uint32_t k = 0; k < have; k++) {
+		const SyscallTrace &e = traceRing[(n - 1 - k) % TRACE_SIZE];
+		if (now - e.t > 2.0)
+			break;
+		counts[e.name ? e.name : "?"]++;
+	}
+	fprintf(h, "syscalls in the last 2 s (from the last %u calls):\n", have);
+	for (const auto &it : counts)
+		fprintf(h, "  %8u  %s\n", it.second, it.first.c_str());
+	fprintf(h, "last 64 syscalls (s before the report, name, a0 a1 a2 -> v0, pc):\n");
+	for (uint32_t k = std::min<uint32_t>(have, 64); k > 0; k--) {
+		const SyscallTrace &e = traceRing[(n - k) % TRACE_SIZE];
+		fprintf(h, "  %8.3f  %-32s %08x %08x %08x -> %08x  %08x\n", now - e.t, e.name ? e.name : "?", e.a0, e.a1, e.a2, e.v0, e.pc);
+	}
+	fclose(h);
+}
+
+static void HangWatchdog() {
+	SetCurrentThreadName("DavPSP-hangwatch");
+	bool written = false;
+	while (!written) {
+		usleep(250000);
+		const int64_t last = lastFlipUs.load(std::memory_order_acquire);
+		if (last == 0)
+			continue;
+		const double since = time_now_d() - last / 1e6;
+		if (since > 2.0) {
+			WriteHangReport(since);
+			written = true;
+		}
+	}
+}
+
 static void CrashSignal(int sig, siginfo_t *info, void *ctx) {
 	WriteCrashReport(sig, info, ctx);
 	signal(sig, SIG_DFL);
@@ -1564,6 +1636,8 @@ static void CrashSignal(int sig, siginfo_t *info, void *ctx) {
 }
 
 static void InstallCrashReport() {
+	unlink(HANG_PATH);
+	std::thread(&HangWatchdog).detach();
 	g_crashReportHook = &WriteCrashReport;  // SIGSEGV/SIGBUS the fault handler does not handle
 	struct sigaction sa{};
 	sa.sa_sigaction = &CrashSignal;
@@ -2339,6 +2413,17 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteOvl(f, t, secs);
 		WriteRtc(f, t, secs);
 		WriteJit(f, t, secs);
+		if (GeWorker::OverlapEnabled()) {
+			GeWorker::OverlapStats o;
+			GeWorker::TakeOverlapStats(&o);
+			const double w = o.reasons[GeWorker::OVA_ARMED] ? (double)o.reasons[GeWorker::OVA_ARMED] : 1.0;
+			fprintf(f, "%7.1f %-6s %4s %9.1f %9.2f %6.1f  %-8s scan=%.2fms arm=%.2fms pages=%.0f runs=%.0f waits/s=%.1f wait=%.2fms/s gewrites/s=%.1f rel_busy/s=%.1f rel=%.2fms idle/s=%.1f nolists/s=%.1f limit=%u sigflow=%u transfer=%u badaddr=%u diverge=%u stack=%u\n",
+				t, "overlap", "=", o.syncs / secs, o.waitMs / secs, o.syncs ? o.reasons[GeWorker::OVA_ARMED] * 100.0 / o.syncs : 0.0, "early",
+				o.scanMs / (o.syncs ? o.syncs : 1), o.armMs / w, o.pages / w, o.runs / w, o.waits / secs, o.waitMs / secs, o.workerWrites / secs,
+				o.releasesBusy / secs, o.releaseMs / w, o.reasons[GeWorker::OVA_IDLE] / secs, o.reasons[GeWorker::OVA_NOLISTS] / secs,
+				o.reasons[GeWorker::OVA_LIMIT], o.reasons[GeWorker::OVA_SIGFLOW], o.reasons[GeWorker::OVA_TRANSFER], o.reasons[GeWorker::OVA_BADADDR],
+				o.reasons[GeWorker::OVA_DIVERGE], o.reasons[GeWorker::OVA_STACK]);
+		}
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);
@@ -2520,6 +2605,7 @@ void Mark() {
 }
 
 void OnActualFlip() {
+	lastFlipUs.store((int64_t)(time_now_d() * 1e6), std::memory_order_release);  // hang report
 	const Clock::time_point now = Clock::now();
 	actualFlips++;
 	if (haveLastFlip) {

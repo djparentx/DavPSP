@@ -54,10 +54,37 @@ void TakeBarrierStats(const std::function<void(const char *who, unsigned int cal
 void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs);
 
 // DAVPSP_STALLASYNC (read once in Configure): 0 = sceGeListUpdateStallAddr waits for the GE thread (default),
-// 1 = it does not wait, 2 = it does not wait but runs the GE interrupts already deferred before returning.
+// 1 = it does not wait, 2 = it does not wait but runs the GE interrupts already deferred before returning,
+// 3 = as 1, but a list already marked NONE/COMPLETED returns INVALID_ID/ALREADY as the waiting path does.
 int StallAsyncMode();
 // The worker has deferred calls (GE interrupts, syncs) not yet run on the emulation thread.
 bool HasDeferred();
+
+// DAVPSP_OVERLAP=1 (read once in Configure; GE thread on, DAVPSP_STALLASYNC off, 4 KB pages): sceGeDrawSync returns
+// while the GE thread still runs the queued lists. GPUCommon scans the queued lists for every page the GE will read
+// and write-protects them (cached and uncached views); a CPU write into one waits until the GE thread is idle, then
+// all protection comes off. The next barrier (any GE call) also waits and releases.
+bool OverlapEnabled();
+// Emulation thread, the worker busy: the scanned pages (bitmap, see OverlapPageIndex) are protected; reset(ctx) runs
+// at the release, on the emulation thread (lists that completed meanwhile become free, as after a waiting DrawSync).
+// Returns the number of mprotect runs.
+int OverlapArm(const uint32_t *pageBits, void (*reset)(void *ctx), void *ctx);
+// Page index of a PSP address for the overlap bitmap (RAM 0x08000000-0x09FFFFFF, then VRAM 0x04000000-0x041FFFFF
+// with its mirrors folded), -1 = not tracked.
+int OverlapPageIndex(uint32_t addr);
+constexpr int OVERLAP_PAGES = (0x02000000 >> 12) + (0x00200000 >> 12);
+constexpr int OVERLAP_WORDS = OVERLAP_PAGES / 32;
+// Fault handler (any thread, signal context): true = an overlap page; it is writable again (after the GE thread
+// finished, unless the GE thread itself is writing); retry the access.
+bool OverlapFault(uintptr_t hostAddress);
+// Diagnostics: one sceGeDrawSync seen by the overlap path; armed = returned early, else abort reason index.
+enum OverlapAbort { OVA_ARMED, OVA_IDLE, OVA_NOLISTS, OVA_LIMIT, OVA_SIGFLOW, OVA_TRANSFER, OVA_BADADDR, OVA_DIVERGE, OVA_STACK, OVA_COUNT };
+void OnOverlapSync(int reason, double scanMs, int pages);
+struct OverlapStats {
+	unsigned int syncs, reasons[OVA_COUNT], waits, workerWrites, releases, releasesBusy;
+	double scanMs, armMs, pages, runs, waitMs, releaseMs;
+};
+void TakeOverlapStats(OverlapStats *out);
 // Diagnostics, emulation thread: one stall update that did not wait; busy = the worker was still running earlier work,
 // pending = deferred calls were waiting at that moment.
 void OnStallAsync(bool busy, bool pending);

@@ -961,6 +961,9 @@ static inline void CallSyscallImpl(MIPSOpcode op, bool diag) {
 	}
 
 	if (info->func) {
+		// TEMPORARY diagnostics (hang report): the call's arguments, recorded with its return value below.
+		const u32 trA0 = currentMIPS->r[MIPS_REG_A0], trA1 = currentMIPS->r[MIPS_REG_A1], trA2 = currentMIPS->r[MIPS_REG_A2];
+		const u32 trPc = currentMIPS->pc;
 		const double diagStart = diag ? time_now_d() : 0.0;  // TEMPORARY diagnostics
 		if (op == idleOp)
 			info->func();
@@ -970,6 +973,7 @@ static inline void CallSyscallImpl(MIPSOpcode op, bool diag) {
 			CallSyscallWithoutFlags(info);
 		if (diag)
 			perf::OnSyscall(info, time_now_d() - diagStart);
+		perf::OnSyscallTrace(info->name, trA0, trA1, trA2, currentMIPS->r[MIPS_REG_V0], trPc);  // TEMPORARY diagnostics
 	} else {
 		// We haven't incremented the stack yet.
 		RETURN(SCE_KERNEL_ERROR_LIBRARY_NOT_YET_LINKED);

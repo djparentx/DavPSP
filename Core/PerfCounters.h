@@ -168,6 +168,9 @@ void OnHazardCheck();
 extern const bool ovlProbeOn;
 extern const bool geReadTrackOn;  // hazardOn || ovlProbeOn: the GE read hooks record ranges
 void OnOvlArm();
+// Hang report: every syscall (emulation thread) into a ring; with no frame for 2 s a watchdog writes
+// /opt/davpsp/davpsp_hang.txt (last 64 calls, counts over the ring's last 2 s, GE list states, GE thread state).
+void OnSyscallTrace(const char *name, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t v0, uint32_t pc);
 void OnOvlSyncCall();  // sceGeDrawSync (mode 0) entry, before waiting for the GE
 void OnOvlDisarm();
 // Fault handler (any thread, signal context): true = a probe page, now writable again; retry the access.
