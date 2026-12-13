@@ -308,6 +308,8 @@ protected:
 
 	// TODO: Unify this. Vulkan and OpenGL are different due to how they buffer data.
 	virtual void FinishDeferred() {}
+	// DavPSP: a display list run stopped at its stall address. Same as FinishDeferred unless the backend overrides it.
+	virtual void FinishDeferredAtStall() { FinishDeferred(); }
 
 	void AdvanceVerts(u32 vertType, int count, int bytesRead) {
 		if ((vertType & GE_VTYPE_IDX_MASK) != GE_VTYPE_IDX_NONE) {

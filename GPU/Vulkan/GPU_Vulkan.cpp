@@ -398,6 +398,10 @@ void GPU_Vulkan::FinishDeferred() {
 	drawEngine_.FinishDeferred();
 }
 
+void GPU_Vulkan::FinishDeferredAtStall() {
+	drawEngine_.FinishDeferredAtStall();
+}
+
 void GPU_Vulkan::InitDeviceObjects() {
 	INFO_LOG(Log::G3D, "GPU_Vulkan::InitDeviceObjects");
 

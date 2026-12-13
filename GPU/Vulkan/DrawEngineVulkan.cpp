@@ -212,6 +212,22 @@ void DrawEngineVulkan::Invalidate(InvalidationCallbackFlags flags) {
 	}
 }
 
+// DAVPSP_STALLDECODE=1 (TEMPORARY switch, default off): when a display list run stops at its stall address, only decode the pending
+// vertices, as the D3D11 backend does, instead of flushing, so the draws can keep merging after the stall. Flush then copies
+// the already decoded vertices to the push buffer. Only when the software path would decode with the same decoder (no
+// weights, or skinning already in the decoder) and for plain draws (no curves).
+static const bool g_stallDecode = [] { const char *e = getenv("DAVPSP_STALLDECODE"); return e && atoi(e) != 0; }();
+
+void DrawEngineVulkan::FinishDeferredAtStall() {
+	if (!numDrawVerts_)
+		return;
+	if (g_stallDecode && dec_ && gstate_c.submitType == SubmitType::DRAW && (dec_->nweights == 0 || (lastVType_ & (1 << 26)))) {
+		DecodeVerts(dec_, decoded_);
+		return;
+	}
+	Flush();
+}
+
 // The inline wrapper in the header checks for numDrawCalls_ == 0
 void DrawEngineVulkan::Flush() {
 	if (!numDrawVerts_) {
@@ -263,8 +279,9 @@ void DrawEngineVulkan::Flush() {
 		PROFILE_THIS_SCOPE("fl_decode");  // TEMPORARY diagnostics
 		const double decStart = time_now_d();  // TEMPORARY diagnostics: one slow decode (bigdec)
 		const int decVertsBefore = numDecodedVerts_;
-		if (applySkinInDecode_ && (lastVType_ & GE_VTYPE_WEIGHT_MASK)) {
+		if ((applySkinInDecode_ && (lastVType_ & GE_VTYPE_WEIGHT_MASK)) || decodeVertsCounter_ > 0) {
 			// If software skinning, we're predecoding into "decoded". So make sure we're done, then push that content.
+			// DavPSP: also when FinishDeferred already decoded some vertices (DAVPSP_STALLDECODE).
 			DecodeVerts(dec_, decoded_);
 			VkDeviceSize size = numDecodedVerts_ * dec_->GetDecVtxFmt().stride;
 			u8 *dest = (u8 *)pushVertex_->Allocate(size, 4, &vbuf, &vbOffset);

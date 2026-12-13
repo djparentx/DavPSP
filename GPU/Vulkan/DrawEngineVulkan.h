@@ -124,6 +124,8 @@ public:
 		// Issue #10095 has a nice example of where this is required.
 		Flush();
 	}
+	// DavPSP: list run stopped at its stall address; with DAVPSP_STALLDECODE=1 only decodes (see DrawEngineVulkan.cpp).
+	void FinishDeferredAtStall();
 
 	VKRPipelineLayout *GetPipelineLayout() const {
 		return pipelineLayout_;

@@ -275,13 +275,6 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s queued/s=%.0f work/job=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
 		totalWait / s, queued / s, (posts + queued) ? workMs / (posts + queued) : 0.0);
 	{
-		unsigned int invCalls = 0, invBatches = 0, invMax = 0;
-		GeWorker::TakeInvBatchStats(&invCalls, &invBatches, &invMax);
-		if (invCalls)
-			fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  batches/s=%.0f avg=%.1f max=%u\n", t, "invbat", "-", invCalls / s, "-", "-", invBatches / s,
-				invBatches ? (double)invCalls / invBatches : 0.0, invMax);
-	}
-	{
 		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
 		unsigned long long segBytes = 0;
 		GeWorker::TakeStallSegStats(&segCalls, &segWrap, &segBytes, &segHashed, &segRewrite);
@@ -345,7 +338,7 @@ static FILE *DetailLog() {
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
 			g_gpuStepCallback = &OnGpuStep;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. invbat (DAVPSP_INVBATCH, default on): count = invalidations per second collected, batches/s = jobs they were queued as, avg and max per batch. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
@@ -1796,7 +1789,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d invbatch=%d hazard=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d hazard=%d stalldecode=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
@@ -1804,7 +1797,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, GeWorker::InvBatchEnabled() ? 1 : 0, hazardOn ? 1 : 0);
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, hazardOn ? 1 : 0, EnvInt("DAVPSP_STALLDECODE"));
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}

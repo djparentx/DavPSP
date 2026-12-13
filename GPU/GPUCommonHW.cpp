@@ -811,13 +811,6 @@ void GPUCommonHW::InvalidateCache(u32 addr, int size, GPUInvalidationType type) 
 	// enqueued before it, before any later list.
 	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
 		const perf::InvSource src = perf::CurrentInvSource();
-		if (GeWorker::InvBatchEnabled()) {
-			GeWorker::QueueInvalidate([](void *ctx, uint32_t a, int sz, int ty, int s) {
-				perf::InvSourceScope diagInvSrc((perf::InvSource)s);
-				((GPUCommonHW *)ctx)->InvalidateCache(a, sz, (GPUInvalidationType)ty);
-			}, this, addr, size, (int)type, (int)src);
-			return;
-		}
 		GeWorker::Queue([this, addr, size, type, src]() {
 			perf::InvSourceScope diagInvSrc(src);
 			InvalidateCache(addr, size, type);

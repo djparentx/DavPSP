@@ -61,6 +61,7 @@ public:
 
 protected:
 	void FinishDeferred() override;
+	void FinishDeferredAtStall() override;
 	void CheckRenderResized(const DisplayLayoutConfig &config) override;
 
 private:
