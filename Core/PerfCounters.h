@@ -103,8 +103,14 @@ void Mark();
 // GE command that is about to run (FastRunLoop): a draw flush that follows is counted under it.
 extern int geCurrentCmd;
 inline void SetGeCmd(int cmd) { geCurrentCmd = cmd; }
-// A draw flush with vertices (DrawEngine Flush): counted under the current GE command.
-void OnDrawFlush();
+// A draw flush with vertices (DrawEngine Flush): counted under the current GE command. caller = return address of
+// Flush(); flushes outside the GE command loop are also counted by caller (flushsite lines).
+void OnDrawFlush(void *caller);
+#if defined(__GNUC__) || defined(__clang__)
+#define PERF_CALLER_ADDR() __builtin_return_address(0)
+#else
+#define PERF_CALLER_ADDR() ((void *)nullptr)
+#endif
 // The flushed draw used software transform; prim type and whether lighting was on.
 void OnSoftDraw(int prim, bool lighting);
 // Why a software-transform draw could not use hardware transform (first reason that holds), with its vertex count.
@@ -144,6 +150,12 @@ void OnClutTexture(int texFormat);
 void OnBBoxTest(bool passed);
 // Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps; vtype = GE vertex type, size = PSP vertex bytes.
 void OnDecodeVerts(int path, int count, uint32_t vtype, int size);
+// DAVPSP_HAZARD=1 (read once, default off): PSP memory the GE read (vertices, texture, CLUT, display list), hashed when read;
+// re-hashed at the next sceGeListEnQueue to count ranges the CPU changed after the GE read them (hazard lines).
+enum HazardType { HZ_VERT, HZ_TEX, HZ_CLUT, HZ_LIST, HZ_COUNT };
+extern const bool hazardOn;
+void OnHazardRead(int type, uint32_t addr, uint32_t size);
+void OnHazardCheck();
 
 // GE thread estimate: display list processing (GPUCommon::ProcessDLQueue) and CPU waits on the GE
 // (sceGeDrawSync / sceGeListSync). A model replays them as if the GE ran on its own core.

@@ -91,6 +91,16 @@ static unsigned int g_routeInline, g_routeWorker;
 static unsigned long long g_routeInlineBytes, g_routeWorkerBytes;
 static uint32_t g_stallInlineMax = 512;
 static double g_workMs;
+// DAVPSP_INVBATCH: texture invalidations from the emulation thread collected here (emulation thread only) and queued as one job.
+struct InvRec {
+	void (*fn)(void *ctx, uint32_t addr, int size, int type, int src);
+	void *ctx;
+	uint32_t addr;
+	int size, type, src;
+};
+static bool g_invBatch = true;
+static std::vector<InvRec> g_invPending;
+static unsigned int g_invCalls, g_invBatches, g_invMax;
 
 void Configure(bool vulkan) {
 	const char *env = getenv("DAVPSP_GE_THREAD");
@@ -98,6 +108,8 @@ void Configure(bool vulkan) {
 	// DAVPSP_STALLINL=0: every continuation after sceGeListUpdateStallAddr goes to the GE thread.
 	const char *inl = getenv("DAVPSP_STALLINL");
 	g_stallInlineMax = (inl && atoi(inl) == 0) ? 0 : 512;
+	const char *invb = getenv("DAVPSP_INVBATCH");
+	g_invBatch = !(invb && atoi(invb) == 0);
 	const char *stall = getenv("DAVPSP_STALLASYNC");
 	g_stallAsync = stall ? atoi(stall) : 0;
 	if (g_stallAsync < 0 || g_stallAsync > 2)
@@ -227,6 +239,26 @@ static void WorkerMain() {
 	perf::OnGeThreadEnd();
 }
 
+// g_lock held: queues the pending invalidations as one job (keeps their order before whatever is queued next).
+static void PushLocked(std::function<void()> &&job);
+static void FlushInvPendingLocked() {
+	if (g_invPending.empty())
+		return;
+	{
+		std::lock_guard<std::mutex> guard(g_statLock);  // g_lock -> g_statLock (nothing takes them the other way round)
+		g_invCalls += (unsigned int)g_invPending.size();
+		g_invBatches++;
+		if (g_invPending.size() > g_invMax)
+			g_invMax = (unsigned int)g_invPending.size();
+	}
+	std::vector<InvRec> batch;
+	batch.swap(g_invPending);
+	PushLocked([batch = std::move(batch)]() {
+		for (const InvRec &r : batch)
+			r.fn(r.ctx, r.addr, r.size, r.type, r.src);
+	});
+}
+
 // g_lock held: starts the thread if needed and appends a job.
 static void PushLocked(std::function<void()> &&job) {
 	if (!g_running) {
@@ -242,6 +274,7 @@ static void PushLocked(std::function<void()> &&job) {
 void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
 	{
 		std::lock_guard<std::mutex> lk(g_lock);
+		FlushInvPendingLocked();
 		PushLocked([fn, ctx, ticks]() { fn(ctx, ticks); });
 	}
 	std::lock_guard<std::mutex> guard(g_statLock);
@@ -251,13 +284,35 @@ void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
 void Queue(std::function<void()> fn) {
 	{
 		std::lock_guard<std::mutex> lk(g_lock);
+		FlushInvPendingLocked();
 		PushLocked(std::move(fn));
 	}
 	std::lock_guard<std::mutex> guard(g_statLock);
 	g_queued++;
 }
 
+void QueueInvalidate(void (*fn)(void *ctx, uint32_t addr, int size, int type, int src), void *ctx, uint32_t addr, int size, int type, int src) {
+	// Emulation thread only. Runs on the worker in order: after everything posted or queued before this call, before anything after it.
+	g_invPending.push_back(InvRec{ fn, ctx, addr, size, type, src });
+}
+
+bool InvBatchEnabled() {
+	return g_invBatch;
+}
+
+void TakeInvBatchStats(unsigned int *calls, unsigned int *batches, unsigned int *maxBatch) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*calls = g_invCalls;
+	*batches = g_invBatches;
+	*maxBatch = g_invMax;
+	g_invCalls = g_invBatches = g_invMax = 0;
+}
+
 void WaitIdle() {
+	if (!t_onWorker) {
+		std::lock_guard<std::mutex> lk(g_lock);
+		FlushInvPendingLocked();
+	}
 	if (!g_busy.load(std::memory_order_acquire))
 		return;
 	std::unique_lock<std::mutex> lk(g_lock);
@@ -265,6 +320,8 @@ void WaitIdle() {
 }
 
 bool IsBusy() {
+	if (!g_invPending.empty())
+		return true;
 	return g_busy.load(std::memory_order_acquire);
 }
 
@@ -294,6 +351,11 @@ void DrainDeferred() {
 void Barrier(const char *who) {
 	if (!g_enabled || t_onWorker)
 		return;
+	if (!g_invPending.empty()) {
+		// Queue the batched invalidations first, so they count as work to wait for (as unbatched queued jobs did).
+		std::lock_guard<std::mutex> lk(g_lock);
+		FlushInvPendingLocked();
+	}
 	const bool busy = g_busy.load(std::memory_order_acquire);
 	double waitMs = 0.0;
 	if (busy) {
@@ -312,8 +374,11 @@ void Barrier(const char *who) {
 
 void Stop() {
 	std::unique_lock<std::mutex> lk(g_lock);
-	if (!g_running)
+	if (!g_running) {
+		g_invPending.clear();  // shutdown with no GE thread: nothing to invalidate
 		return;
+	}
+	FlushInvPendingLocked();
 	g_idleCv.wait(lk, [] { return !g_busy.load(std::memory_order_acquire); });
 	g_quit = true;
 	g_workCv.notify_one();
@@ -670,6 +735,8 @@ void GPUCommon::ResetMatrices() {
 
 u32 GPUCommon::EnqueueList(u32 listpc, u32 stall, int subIntrBase, PSPPointer<PspGeListArgs> args, bool head, bool *runList) {
 	GeWorker::Barrier("EnqueueList");  // DavPSP GE thread
+	if (perf::hazardOn)
+		perf::OnHazardCheck();  // TEMPORARY diagnostics
 	*runList = false;
 
 	// TODO Check the stack values in missing arg and ajust the stack depth
@@ -1227,6 +1294,7 @@ DLResult GPUCommon::ProcessDLQueueImpl(u64 ticks) {
 		}
 
 		const bool useFastRunLoop = useFastRunLoop_;
+		const u32 hazardStartPc = list.pc;  // TEMPORARY diagnostics
 
 		while (gpuState == GPUSTATE_RUNNING) {
 			if (list.pc == list.stall) {
@@ -1258,6 +1326,8 @@ DLResult GPUCommon::ProcessDLQueueImpl(u64 ticks) {
 		}
 
 		FinishDeferred();
+		if (perf::hazardOn && list.pc > hazardStartPc)
+			perf::OnHazardRead(perf::HZ_LIST, hazardStartPc, list.pc - hazardStartPc);  // TEMPORARY diagnostics
 		if (debugRecording_)
 			recorder_.NotifyCPU();
 

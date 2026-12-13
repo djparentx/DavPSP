@@ -51,6 +51,7 @@
 #include "Core/Debugger/SymbolMap.h"
 #include "Core/ELF/ParamSFO.h"
 #include "Core/HLE/HLE.h"
+#include "Core/MemMap.h"
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/MIPS/MIPS.h"
@@ -60,6 +61,7 @@
 #include "GPU/GPU.h"
 #include "GPU/GeWorker.h"
 #include "GPU/ge_constants.h"
+#include "ext/xxhash.h"
 #include "GPU/Debugger/GECommandTable.h"
 
 namespace perf {
@@ -178,9 +180,18 @@ struct InterpSlot {
 	const char *name;
 	unsigned int count;
 	unsigned int prefixed;  // executions with a non-default VFPU S/T/D prefix pending
+	unsigned long long ticks;  // time spent in the interpreter function (counter ticks)
 };
 static InterpSlot interpSlots[INTERP_SLOTS];
 static unsigned long long interpTotal;
+static unsigned long long interpTotalTicks;
+#if defined(__aarch64__) && defined(__linux__)
+static inline unsigned long long InterpTicks() { unsigned long long v; asm volatile("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+static inline double InterpTickHz() { unsigned long long f; asm volatile("mrs %0, cntfrq_el0" : "=r"(f)); return f ? (double)f : 1e9; }
+#else
+static inline unsigned long long InterpTicks() { return (unsigned long long)(time_now_d() * 1e9); }
+static inline double InterpTickHz() { return 1e9; }
+#endif
 
 // System readings
 struct CpuTimes {
@@ -264,6 +275,13 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s queued/s=%.0f work/job=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
 		totalWait / s, queued / s, (posts + queued) ? workMs / (posts + queued) : 0.0);
 	{
+		unsigned int invCalls = 0, invBatches = 0, invMax = 0;
+		GeWorker::TakeInvBatchStats(&invCalls, &invBatches, &invMax);
+		if (invCalls)
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  batches/s=%.0f avg=%.1f max=%u\n", t, "invbat", "-", invCalls / s, "-", "-", invBatches / s,
+				invBatches ? (double)invCalls / invBatches : 0.0, invMax);
+	}
+	{
 		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
 		unsigned long long segBytes = 0;
 		GeWorker::TakeStallSegStats(&segCalls, &segWrap, &segBytes, &segHashed, &segRewrite);
@@ -327,10 +345,11 @@ static FILE *DetailLog() {
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
 			g_gpuStepCallback = &OnGpuStep;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. invbat (DAVPSP_INVBATCH, default on): count = invalidations per second collected, batches/s = jobs they were queued as, avg and max per batch. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
-			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
-			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
+			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
+			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
+			fprintf(detailLog, "# hazard (DAVPSP_HAZARD=1): PSP memory the GE read since the last sceGeListEnQueue, re-hashed there. count = ranges checked/s, pct = %% of them the CPU changed after the GE read them, type, changed/s, vram/s = changed ranges in VRAM, kb/s checked, chkb/s changed. '=' line: checks/s, ms/s re-hashing (emulation thread), readms/s hashing at read time (GE thread), dropped/s = ranges not tracked (table full). list = linear span from where a run started to where it stopped.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
 			fprintf(detailLog, "# fbbind: VulkanRenderManager::BindFramebufferAsRenderTarget calls per second; same = rebind of the framebuffer already being rendered (scans the step's commands), newstep = new render step; scanned = commands scanned by same-framebuffer rebinds. profth: profiler thread slots in use (max 16, the last one kept for the GE thread), threads that found no free slot (not profiled), then slot=thread name.\n");
 			fprintf(detailLog, "# astr: audio time-stretch (AudioStretch=True): count = mix calls/s, ms = SoundTouch time per second on the audio thread, tempo avg/min (1.000 = full speed, lower = stretched), PSP frames in/s, device frames out/s, frames padded/s (gaps left after stretching).\n");
@@ -885,6 +904,12 @@ static void WriteHotGe(FILE *f, double t) {
 // ---- GE diagnostics ----
 int geCurrentCmd = -1;
 static unsigned int flushByCmd[257];  // [256] = flush outside the GE command loop
+static constexpr int FLUSHSITE_SLOTS = 128;
+struct FlushSite {
+	uintptr_t addr;
+	unsigned int count;
+};
+static FlushSite flushSites[FLUSHSITE_SLOTS];  // callers of flushes outside the GE command loop
 static unsigned int primTypes[8];
 static unsigned int softDraws, softLines, softLight;
 static unsigned int swxfDraws[SWXF_COUNT];
@@ -944,8 +969,23 @@ static std::unordered_map<uint32_t, TexHashKeyTally> texHashByKey;
 static unsigned int bboxTests, bboxCulled;
 static unsigned long long decodeVerts[3];
 
-void OnDrawFlush() {
-	flushByCmd[geCurrentCmd >= 0 && geCurrentCmd < 256 ? geCurrentCmd : 256]++;
+void OnDrawFlush(void *caller) {
+	const bool outside = !(geCurrentCmd >= 0 && geCurrentCmd < 256);
+	flushByCmd[outside ? 256 : geCurrentCmd]++;
+	if (outside) {
+		// Fixed open-addressing table, no allocation; counts may be slightly off if both threads flush at once.
+		const uintptr_t a = (uintptr_t)caller;
+		uint32_t slot = (uint32_t)((a >> 2) * 2654435761u) % FLUSHSITE_SLOTS;
+		for (int probe = 0; probe < FLUSHSITE_SLOTS; probe++) {
+			FlushSite &s = flushSites[slot];
+			if (s.addr == a || !s.addr) {
+				s.addr = a;
+				s.count++;
+				break;
+			}
+			slot = (slot + 1) % FLUSHSITE_SLOTS;
+		}
+	}
 }
 
 void OnSoftDraw(int prim, bool lighting) {
@@ -1136,12 +1176,95 @@ void OnDecodeVerts(int path, int count, uint32_t vtype, int size) {
 	v.size = size;
 }
 
+// ---- DAVPSP_HAZARD ----
+const bool hazardOn = [] { const char *e = getenv("DAVPSP_HAZARD"); return e && atoi(e) != 0; }();
+struct HazardRec {
+	uint64_t hash;
+	uint8_t type;
+};
+struct HazardTally {
+	unsigned int checked, changed, changedVram;
+	unsigned long long bytes, changedBytes;
+};
+static constexpr size_t HZ_MAX_RANGES = 16384;
+static constexpr uint32_t HZ_MAX_BYTES = 1024 * 1024;
+static std::mutex hzLock;  // reads come from the GE thread, the check from the emulation thread
+static std::unordered_map<uint64_t, HazardRec> hzReads;  // key = addr << 32 | size, hash of the last read
+static HazardTally hzTally[HZ_COUNT];
+static unsigned int hzChecks, hzDropped;
+static double hzReadMs, hzCheckMs;
+
+void OnHazardRead(int type, uint32_t addr, uint32_t size) {
+	if (type < 0 || type >= HZ_COUNT)
+		return;
+	addr &= 0x3FFFFFFF;
+	if (size > HZ_MAX_BYTES)
+		size = HZ_MAX_BYTES;
+	size = Memory::ClampValidSizeAt(addr, size);
+	if (!size)
+		return;
+	const double start = time_now_d();
+	const uint64_t hash = XXH3_64bits(Memory::GetPointerUnchecked(addr), size);
+	const uint64_t key = ((uint64_t)addr << 32) | size;
+	std::lock_guard<std::mutex> guard(hzLock);
+	auto it = hzReads.find(key);
+	if (it != hzReads.end()) {
+		it->second.hash = hash;
+		it->second.type = (uint8_t)type;
+	} else if (hzReads.size() < HZ_MAX_RANGES) {
+		hzReads.emplace(key, HazardRec{ hash, (uint8_t)type });
+	} else {
+		hzDropped++;
+	}
+	hzReadMs += (time_now_d() - start) * 1000.0;
+}
+
+void OnHazardCheck() {
+	const double start = time_now_d();
+	std::lock_guard<std::mutex> guard(hzLock);
+	hzChecks++;
+	for (const auto &kv : hzReads) {
+		const uint32_t addr = (uint32_t)(kv.first >> 32);
+		const uint32_t size = (uint32_t)kv.first;
+		HazardTally &tally = hzTally[kv.second.type];
+		tally.checked++;
+		tally.bytes += size;
+		if (XXH3_64bits(Memory::GetPointerUnchecked(addr), size) != kv.second.hash) {
+			tally.changed++;
+			tally.changedBytes += size;
+			if (Memory::IsVRAMAddress(addr))
+				tally.changedVram++;
+		}
+	}
+	hzReads.clear();
+	hzCheckMs += (time_now_d() - start) * 1000.0;
+}
+
+static void WriteHazard(FILE *f, double t, double s) {
+	if (!hazardOn)
+		return;
+	static const char *const names[HZ_COUNT] = { "verts", "texture", "clut", "list" };
+	std::lock_guard<std::mutex> guard(hzLock);
+	for (int i = 0; i < HZ_COUNT; i++) {
+		HazardTally &h = hzTally[i];
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6.1f  %-8s changed/s=%.0f vram/s=%.0f kb/s=%.0f chkb/s=%.0f\n", t, "hazard", "-",
+			h.checked / s, "-", h.checked ? h.changed * 100.0 / h.checked : 0.0, names[i], h.changed / s, h.changedVram / s,
+			h.bytes / 1024.0 / s, h.changedBytes / 1024.0 / s);
+		h = HazardTally{};
+	}
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  %-8s readms/s=%.2f dropped/s=%.0f\n", t, "hazard", "=", hzChecks / s, hzCheckMs / s, "-",
+		"checks", hzReadMs / s, hzDropped / s);
+	hzChecks = hzDropped = 0;
+	hzReadMs = hzCheckMs = 0.0;
+}
+
 static const char *const primNames[8] = { "points", "lines", "line_strip", "triangles", "tri_strip", "tri_fan", "rectangles", "keep_prev" };
 
 static void WriteGeStats(FILE *f, double t, double s) {
 	// Draw flushes by the GE command that caused them.
 	std::vector<std::pair<int, unsigned int>> reasons;
 	unsigned int flushTotal = 0;
+	const unsigned int outsideTotal = flushByCmd[256];
 	for (int i = 0; i < 257; i++) {
 		if (flushByCmd[i])
 			reasons.emplace_back(i, flushByCmd[i]);
@@ -1153,6 +1276,27 @@ static void WriteGeStats(FILE *f, double t, double s) {
 		const char *name = reasons[i].first == 256 ? "outside_ge_loop" : GECmdInfoByCmd((GECommand)reasons[i].first).name;
 		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "flush", i + 1, reasons[i].second / s, "-",
 			flushTotal ? reasons[i].second * 100.0 / flushTotal : 0.0, name ? name : "?");
+	}
+	// Flushes outside the GE command loop by caller (function containing the call), top 8.
+	std::vector<FlushSite> sites;
+	for (FlushSite &s : flushSites) {
+		if (s.addr && s.count)
+			sites.push_back(s);
+		s.addr = 0;
+		s.count = 0;
+	}
+	std::sort(sites.begin(), sites.end(), [](const FlushSite &a, const FlushSite &b) { return a.count > b.count; });
+	for (int i = 0; i < (int)sites.size() && i < 8; i++) {
+#ifdef DAVPSP_HOTPC_SUPPORTED
+		bool isLibc = false;
+		const std::string site = NativeName(sites[i].addr, &isLibc);
+#else
+		char hex[32];
+		snprintf(hex, sizeof(hex), "0x%lx", (unsigned long)sites[i].addr);
+		const std::string site = hex;
+#endif
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %s\n", t, "fsite", i + 1, sites[i].count / s, "-",
+			outsideTotal ? sites[i].count * 100.0 / outsideTotal : 0.0, site.c_str());
 	}
 
 	unsigned int primTotal = 0;
@@ -1333,14 +1477,18 @@ static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 			interp.push_back(slot);
 		slot.count = 0;
 		slot.prefixed = 0;
+		slot.ticks = 0;
 	}
 	std::sort(interp.begin(), interp.end(), [](const InterpSlot &a, const InterpSlot &b) { return a.count > b.count; });
 	for (int i = 0; i < (int)interp.size() && i < DETAIL_TOP_N; i++) {
-		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6.1f  %-8s pfx=%.0f\n", t, "interp", i + 1,
-			interp[i].count / intervalSec, "-", interpTotal ? interp[i].count * 100.0 / interpTotal : 0.0, interp[i].name,
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  %-8s pfx=%.0f\n", t, "interp", i + 1,
+			interp[i].count / intervalSec, interp[i].ticks * 1000.0 / InterpTickHz() / intervalSec, interpTotal ? interp[i].count * 100.0 / interpTotal : 0.0, interp[i].name,
 			interp[i].prefixed / intervalSec);
 	}
+	if (interpTotal)
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  %-8s\n", t, "interp", "=", interpTotal / intervalSec, interpTotalTicks * 1000.0 / InterpTickHz() / intervalSec, 100.0, "total");
 	interpTotal = 0;
+	interpTotalTicks = 0;
 }
 
 // A host frame took longer than HITCH_MS: log its largest profiler categories.
@@ -1648,7 +1796,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d invbatch=%d hazard=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
@@ -1656,7 +1804,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1);
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, GeWorker::InvBatchEnabled() ? 1 : 0, hazardOn ? 1 : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -1717,6 +1865,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		GeWorker::Barrier("stats");  // the GE counters below are written by the GE thread
 		WriteHleAndInterp(f, t, secs);
 		WriteGeStats(f, t, secs);
+		WriteHazard(f, t, secs);
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);
@@ -1738,6 +1887,7 @@ void OnSyscall(const HLEFunction *func, double seconds) {
 
 void CountedInterpret(Memory::Opcode op) {
 	const char *name = MIPSGetName(op);
+	InterpSlot *curSlot = &interpSlots[0];  // replaced by the op's own slot below (a full table keeps timing in slot 0)
 	// Open addressing on the (static) name pointer.
 	uint32_t slot = (uint32_t)(((uintptr_t)name >> 3) * 2654435761u) % INTERP_SLOTS;
 	for (int probe = 0; probe < INTERP_SLOTS; probe++) {
@@ -1745,6 +1895,7 @@ void CountedInterpret(Memory::Opcode op) {
 		if (s.name == name || !s.name) {
 			s.name = name;
 			s.count++;
+			curSlot = &s;
 			const u32 *ctrl = currentMIPS->vfpuCtrl;
 			if (ctrl[VFPU_CTRL_SPREFIX] != 0xE4 || ctrl[VFPU_CTRL_TPREFIX] != 0xE4 || ctrl[VFPU_CTRL_DPREFIX] != 0)
 				s.prefixed++;
@@ -1754,8 +1905,13 @@ void CountedInterpret(Memory::Opcode op) {
 	}
 	interpTotal++;
 	MIPSInterpretFunc func = MIPSGetInterpretFunc(op);
-	if (func)
+	if (func) {
+		const unsigned long long start = InterpTicks();
 		func(op);
+		const unsigned long long used = InterpTicks() - start;
+		curSlot->ticks += used;
+		interpTotalTicks += used;
+	}
 }
 
 void OnJitBlockCompiled() {

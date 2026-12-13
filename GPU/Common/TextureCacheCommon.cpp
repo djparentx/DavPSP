@@ -463,6 +463,8 @@ TexCacheEntry *TextureCacheCommon::SetTexture() {
 
 	int bufw = GetTextureBufw(0, texaddr, texFormat);
 	u8 maxLevel = gstate.getTextureMaxLevel();
+	if (perf::hazardOn)
+		perf::OnHazardRead(perf::HZ_TEX, texaddr, (textureBitsPerPixel[texFormat] * bufw * h) / 8);  // TEMPORARY diagnostics
 
 	u32 minihash = MiniHash((const u32 *)Memory::GetPointerUnchecked(texaddr));
 
@@ -1388,6 +1390,8 @@ void TextureCacheCommon::LoadClut(u32 clutAddr, u32 loadBytes, GPURecord::Record
 		clutMaxBytes_ = std::max(clutMaxBytes_, loadBytes);
 		return;
 	}
+	if (perf::hazardOn)
+		perf::OnHazardRead(perf::HZ_CLUT, clutAddr, loadBytes);  // TEMPORARY diagnostics
 
 	if (Memory::IsVRAMAddress(clutAddr)) {
 		// Clear the uncached and mirror bits, etc. to match framebuffers.

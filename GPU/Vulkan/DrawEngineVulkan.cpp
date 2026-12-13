@@ -217,7 +217,7 @@ void DrawEngineVulkan::Flush() {
 	if (!numDrawVerts_) {
 		return;
 	}
-	perf::OnDrawFlush();  // TEMPORARY diagnostics
+	perf::OnDrawFlush(PERF_CALLER_ADDR());  // TEMPORARY diagnostics
 
 	VulkanRenderManager *renderManager = (VulkanRenderManager *)draw_->GetNativeObject(Draw::NativeObject::RENDER_MANAGER);
 

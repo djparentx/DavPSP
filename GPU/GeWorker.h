@@ -33,6 +33,13 @@ void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks);
 // Emulation thread: runs fn on the worker after everything already posted or queued, without waiting for it.
 // Only for work whose result the emulation thread does not read (any later read goes through a Barrier).
 void Queue(std::function<void()> fn);
+// Emulation thread, DAVPSP_INVBATCH: like Queue for texture invalidations, but collected and queued as one job at the next
+// Post, Queue, WaitIdle, Barrier or Stop. fn(ctx, addr, size, type, src) runs on the worker in order.
+void QueueInvalidate(void (*fn)(void *ctx, uint32_t addr, int size, int type, int src), void *ctx, uint32_t addr, int size, int type, int src);
+// DAVPSP_INVBATCH (read once in Configure): 0 = every invalidation is its own queued job; default on.
+bool InvBatchEnabled();
+// Diagnostics: invalidations batched, batches queued, largest batch since the last call; then resets.
+void TakeInvBatchStats(unsigned int *calls, unsigned int *batches, unsigned int *maxBatch);
 // Waits until the worker is idle.
 void WaitIdle();
 // The worker has posted or queued work not yet finished.
