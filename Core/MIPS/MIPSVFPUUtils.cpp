@@ -17,6 +17,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <cstdlib>
 
 #include "Common/BitScan.h"
 #include "Common/File/VFS/VFS.h"
@@ -1061,7 +1062,19 @@ static inline uint32_t vfpu_sin_fixed(uint32_t arg) {
 	return v;
 }
 
+// DavPSP: DAVPSP_FASTTRIG=1 (TEMPORARY switch, default off): vsin/vcos/vasin/vexp2 use upstream's earlier
+// approximations (MIPSVFPUFallbacks.cpp, the pre-#16984 code) instead of the bit-exact table versions. The tables
+// (~480 KB sin/cos, ~1.3 MB asin, ~260 KB exp2) are read with dependent lookups on every call; on the RK3326 these
+// helpers took 5-12% of the emulation thread (MC3, GTAVC, Dante).
+static const bool g_vfpuFastTrig = [] { const char *e = getenv("DAVPSP_FASTTRIG"); return e && atoi(e) != 0; }();
+
+bool VfpuFastTrigEnabled() {
+	return g_vfpuFastTrig;
+}
+
 float vfpu_sin(float x) {
+	if (g_vfpuFastTrig)
+		return vfpu_sin_fallback(x);
 	static bool loaded =
 		LOAD_TABLE(vfpu_sin_lut8192,              4100)&&
 		LOAD_TABLE(vfpu_sin_lut_delta,          262144)&&
@@ -1101,6 +1114,8 @@ float vfpu_sin(float x) {
 }
 
 float vfpu_cos(float x) {
+	if (g_vfpuFastTrig)
+		return vfpu_cos_fallback(x);
 	static bool loaded =
 		LOAD_TABLE(vfpu_sin_lut8192,              4100)&&
 		LOAD_TABLE(vfpu_sin_lut_delta,          262144)&&
@@ -1360,6 +1375,8 @@ static uint32_t vfpu_asin_fixed(uint32_t x) {
 }
 
 float vfpu_asin(float x) {
+	if (g_vfpuFastTrig)
+		return vfpu_asin_fallback(x);
 	static bool loaded =
 		LOAD_TABLE(vfpu_asin_lut65536,      1536)&&
 		LOAD_TABLE(vfpu_asin_lut_indices, 798916)&&
@@ -1404,6 +1421,8 @@ static inline uint32_t vfpu_exp2_fixed(uint32_t x) {
 }
 
 float vfpu_exp2(float x) {
+	if (g_vfpuFastTrig)
+		return vfpu_exp2_fallback(x);
 	static bool loaded =
 		LOAD_TABLE(vfpu_exp2_lut65536,    512)&&
 		LOAD_TABLE(vfpu_exp2_lut,      262144);

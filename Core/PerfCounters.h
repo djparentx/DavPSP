@@ -53,8 +53,13 @@ float GetRendCpuTime();
 void OnSyscall(const HLEFunction *func, double seconds);
 // The ARM64 JIT calls this instead of the interpreter function for instructions it can't compile.
 void CountedInterpret(Memory::Opcode op);
-void OnJitBlockCompiled();
+void OnJitBlockCompiled(uint32_t guestAddr);
 void OnJitBlockDestroyed();
+// MIPSState::InvalidateICache: caller = native return address; blocks it destroys are counted against it.
+void OnJitInvalidateBegin(uintptr_t caller);
+void OnJitInvalidateEnd();
+// Time spent in the JIT compiler (Arm64Jit::Compile), ms.
+void OnJitCompileTime(double ms);
 void OnJitCacheClear();
 
 // Where a texture invalidation came from. Set with InvSourceScope around gpu->InvalidateCache().
@@ -163,6 +168,7 @@ void OnHazardCheck();
 extern const bool ovlProbeOn;
 extern const bool geReadTrackOn;  // hazardOn || ovlProbeOn: the GE read hooks record ranges
 void OnOvlArm();
+void OnOvlSyncCall();  // sceGeDrawSync (mode 0) entry, before waiting for the GE
 void OnOvlDisarm();
 // Fault handler (any thread, signal context): true = a probe page, now writable again; retry the access.
 bool OnOvlFault(uintptr_t hostAddress);

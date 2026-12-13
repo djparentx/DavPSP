@@ -17,3 +17,7 @@ void InstallExceptionHandler(BadAccessHandler accessHandler);
 
 // Implementation note: This must be a no-op if InstallExceptionHandler hasn't been called.
 void UninstallExceptionHandler();
+
+// DavPSP TEMPORARY diagnostics: called (Unix only) for a SIGSEGV/SIGBUS the access handler did not handle, before the
+// default action. info = siginfo_t *, context = ucontext_t *.
+extern void (*g_crashReportHook)(int sig, void *info, void *context);

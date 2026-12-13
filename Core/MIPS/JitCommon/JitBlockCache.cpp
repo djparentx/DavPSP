@@ -172,8 +172,8 @@ static void ExpandRange(std::pair<u32, u32> &range, u32 newStart, u32 newEnd) {
 }
 
 void JitBlockCache::FinalizeBlock(int block_num, bool block_link) {
-	perf::OnJitBlockCompiled();  // TEMPORARY diagnostics
 	JitBlock &b = blocks_[block_num];
+	perf::OnJitBlockCompiled(b.originalAddress);  // TEMPORARY diagnostics
 
 	b.originalFirstOpcode = Memory::Read_Opcode_JIT(b.originalAddress);
 	MIPSOpcode opcode = GetEmuHackOpForBlock(block_num);

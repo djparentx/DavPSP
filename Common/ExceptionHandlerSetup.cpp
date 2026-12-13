@@ -22,6 +22,9 @@
 static BadAccessHandler g_badAccessHandler;
 static void *altStack = nullptr;
 
+// DavPSP TEMPORARY diagnostics (see header).
+void (*g_crashReportHook)(int sig, void *info, void *context) = nullptr;
+
 #ifdef MACHINE_CONTEXT_SUPPORTED
 
 // We cannot handle exceptions in UWP builds. Bleh.
@@ -250,6 +253,8 @@ static void sigsegv_handler(int sig, siginfo_t* info, void* raw_context) {
 		ctx
 #endif
 	)) {
+		if (g_crashReportHook)
+			g_crashReportHook(sig, info, raw_context);  // DavPSP TEMPORARY diagnostics
 		// retry and crash
 		// According to the sigaction man page, if sa_flags "SA_SIGINFO" is set to the sigaction
 		// function pointer, otherwise sa_handler contains one of:

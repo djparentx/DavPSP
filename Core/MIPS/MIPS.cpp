@@ -36,6 +36,7 @@
 #include "Core/System.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/CoreTiming.h"
+#include "Core/PerfCounters.h"
 
 MIPSState mipsr4k;
 MIPSState *currentMIPS = &mipsr4k;
@@ -372,7 +373,9 @@ void MIPSState::InvalidateICache(u32 address, int length) {
 	// Note that the backend is responsible for ensuring native code can still be returned to.
 	std::lock_guard<std::recursive_mutex> guard(MIPSComp::jitLock);
 	if (MIPSComp::jit && length != 0) {
+		perf::OnJitInvalidateBegin((uintptr_t)__builtin_return_address(0));  // TEMPORARY diagnostics
 		MIPSComp::jit->InvalidateCacheAt(address, length);
+		perf::OnJitInvalidateEnd();
 	}
 }
 

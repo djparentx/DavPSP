@@ -39,6 +39,7 @@
 #include <tuple>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <execinfo.h>
 #define DAVPSP_HOTPC_SUPPORTED 1
 #endif
 
@@ -53,10 +54,12 @@
 #include "Core/ELF/ParamSFO.h"
 #include "Core/HLE/HLE.h"
 #include "Core/MemMap.h"
+#include "Common/ExceptionHandlerSetup.h"
 #include "Core/MIPS/JitCommon/JitBlockCache.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/MIPS/MIPS.h"
 #include "Core/MIPS/MIPSTables.h"
+#include "Core/MIPS/MIPSVFPUUtils.h"
 #include "Core/PerfCounters.h"
 #include "Core/System.h"
 #include "GPU/GPU.h"
@@ -79,6 +82,8 @@ static constexpr const char *GPU_FREQ_PATH = "/sys/class/devfreq/ff400000.gpu/cu
 static constexpr const char *DMC_FREQ_PATH = "/sys/class/devfreq/dmc/cur_freq";
 static constexpr const char *GPU_LOAD_PATH = "/sys/class/devfreq/ff400000.gpu/load";
 static constexpr const char *DETAIL_LOG_PATH = "/opt/davpsp/davpsp_detail.log";
+static constexpr const char *CRASH_PATH = "/opt/davpsp/davpsp_crash.txt";
+static void InstallCrashReport();
 static constexpr double HITCH_MS = 50.0;
 // Host frame time of the last logged interval: a hitch must also be over twice this, so slow games don't log every frame.
 static double lastIntervalHostFrameMs = 0.0;
@@ -338,12 +343,17 @@ static FILE *DetailLog() {
 		detailLogTried = true;
 		detailLog = fopen(DETAIL_LOG_PATH, "w");
 		if (detailLog) {
+			unlink(CRASH_PATH);
+			InstallCrashReport();
 			g_gpuStepCallback = &OnGpuStep;
 			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# ovl (DAVPSP_OVLPROBE=1): windows from sceGeDrawSync (mode 0, GE finished) to the next sceGeListEnQueue/UpdateStallAddr, with the pages the GE read write-protected. count = windows/s, ms = avg window length, pct = %% of windows the CPU wrote into that type before the window ended, type (any = first of all types), safe = avg ms before the first write (window length if none), first = avg ms to the first write when there was one, pages = avg pages protected. '=' line: windows/s, ms to protect, runs = mprotect runs, faults = writes caught per window, histogram of 'any' safe ms over the interval.\n");
+			fprintf(detailLog, "# jit: '=' line: count = blocks compiled/s, ms = ms/s in the JIT compiler, pct = %% of compiles of an address already compiled this run, addrs/s = distinct addresses, blocks_run = distinct addresses compiled this run. jitadr: top 6 compiled addresses this interval (count/s, run = times compiled this run, function). jitinv: top 6 InvalidateICache callers by blocks destroyed (count = calls/s, blocks/s, native caller). fasttrig in the config line = DAVPSP_FASTTRIG.\n");
+			fprintf(detailLog, "# ovlsim (DAVPSP_OVLPROBE=1): overlap model per window: count = windows/s, ms = avg sceGeDrawSync wait (call to GE finished), pct = %% of that wait the model saves, delay = avg ms the CPU would wait for the GE to pass a page it writes, saved = avg ms saved per frame, waits = writes that had to wait, writes = pages first-written in the window, histogram of saved ms. Uses the GE read times of the serial run (GE thread not slowed by the CPU running alongside).\n");
+			fprintf(detailLog, "# crash: a signal nobody handles (SIGSEGV/SIGBUS not handled by the fault handler, SIGILL, SIGABRT, SIGTRAP, SIGFPE) writes /opt/davpsp/davpsp_crash.txt: signal, address, thread, registers, frame-pointer backtrace with names, guest PC when in JIT code.\n");
 			fprintf(detailLog, "# rtcspin (sceRtcGetCurrentTick): top 4 callers: count = calls/s, pct = %% of all calls, caller (return address), spin/s = calls that idled to the next event (DAVPSP_RTCSPIN, cap in us, default 20, 0 = off), gapcyc = avg PSP cycles from its previous call returning to this call (spin needs 4 in a row under 3000). '=' line: calls/s, pct = %% of calls that idled, idled_psp_ms/s = PSP time skipped per second. Guest code of the top callers and hot functions: /opt/davpsp/davpsp_guest.txt (written once, at 20 s).\n");
 			fprintf(detailLog, "# hazard (DAVPSP_HAZARD=1): PSP memory the GE read since the last sceGeListEnQueue, re-hashed there. count = ranges checked/s, pct = %% of them the CPU changed after the GE read them, type, changed/s, vram/s = changed ranges in VRAM, kb/s checked, chkb/s changed. '=' line: checks/s, ms/s re-hashing (emulation thread), readms/s hashing at read time (GE thread), dropped/s = ranges not tracked (table full). list = linear span from where a run started to where it stopped.\n");
 			fprintf(detailLog, "# gestat: count = draw flushes per second; texhash = texture hashes (same = data unchanged), bbox = Execute_Prim culling tests, soft = software-transform draws, decverts = vertices decoded by path.\n");
@@ -731,6 +741,7 @@ static void WriteLibcCallers(FILE *f, double t, const char *kind, const uintptr_
 }
 
 static void DumpGuest(const std::vector<std::pair<uint32_t, unsigned int>> &hot);
+static void WriteJit(FILE *f, double t, double s);
 
 // Groups the samples of the last interval by guest function and writes the top ones.
 static void WriteHotPc(FILE *f, double t) {
@@ -1254,6 +1265,29 @@ struct OvlTally {
 };
 static OvlTally ovlTally;  // emulation thread
 
+// Overlap simulation (ovlsim lines). For each page, when the GE last read it (host time, GE thread, hzLock); the first
+// CPU write per page in the window (fault handler). At the end of a window, the model replays the window with the CPU
+// resuming at the sceGeDrawSync call instead of after the GE finished: a write to a page the GE reads later waits until
+// that read; everything else runs on. saved = DrawSync wait - total waiting in the model.
+static double ovlLastRead[OVL_PAGES];       // hzLock
+static double ovlLastReadArmed[OVL_PAGES];  // this window
+static double ovlGeFirst, ovlGeLast;        // hzLock: first and last GE read since the last arm
+static double ovlSyncCallTime;              // emulation thread: sceGeDrawSync (mode 0) entry
+static double ovlSyncCallArmed;
+struct OvlWrite {
+	int page;
+	int64_t us;
+};
+static constexpr int OVL_MAX_WRITES = 4096;
+static OvlWrite ovlWrites[OVL_MAX_WRITES];
+static std::atomic<int> ovlWriteCount{ 0 };
+struct OvlSimTally {
+	unsigned int windows, waits, writes;
+	double syncWaitMs, delayMs, savedMs;
+	unsigned int hist[5];  // saved ms: <1, 1-5, 5-10, 10-20, >=20
+};
+static OvlSimTally ovlSim;
+
 static inline double OvlNow() {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1269,13 +1303,23 @@ static inline int OvlPageIndex(uint32_t addr) {
 	return -1;
 }
 
-static void OvlMarkLocked(int type, uint32_t addr, uint32_t size) {
+static void OvlMarkLocked(int type, uint32_t addr, uint32_t size, double now) {
 	const uint32_t end = addr + size;
 	for (uint32_t a = addr & ~0xFFFu; a < end; a += 0x1000) {
 		const int idx = OvlPageIndex(a);
-		if (idx >= 0)
+		if (idx >= 0) {
 			ovlAccum[type][idx >> 5] |= 1u << (idx & 31);
+			ovlLastRead[idx] = now;
+		}
 	}
+	if (ovlGeFirst == 0.0)
+		ovlGeFirst = now;
+	ovlGeLast = now;
+}
+
+void OnOvlSyncCall() {
+	if (ovlProbeOn)
+		ovlSyncCallTime = OvlNow();
 }
 
 // Pages [first, first + count) in every view: read-only (protect) or read-write. A run never crosses RAM/VRAM.
@@ -1333,6 +1377,9 @@ bool OnOvlFault(uintptr_t hostAddress) {
 			}
 		}
 		ovlFaults.fetch_add(1, std::memory_order_relaxed);
+		const int w = ovlWriteCount.fetch_add(1, std::memory_order_relaxed);
+		if (w < OVL_MAX_WRITES)
+			ovlWrites[w] = OvlWrite{ idx, us };
 	}
 	OvlProtectRun(idx, 1, false);
 	return true;
@@ -1372,6 +1419,31 @@ void OnOvlDisarm() {
 		if (t == HZ_COUNT)
 			k.hist[safeMs < 1.0 ? 0 : safeMs < 5.0 ? 1 : safeMs < 10.0 ? 2 : safeMs < 20.0 ? 3 : 4]++;
 	}
+	// Overlap simulation.
+	const double syncWait = ovlArmTime - ovlSyncCallArmed;
+	if (ovlSyncCallArmed > 0.0 && syncWait > 0.0) {
+		const int n = std::min(ovlWriteCount.load(std::memory_order_relaxed), OVL_MAX_WRITES);
+		std::sort(ovlWrites, ovlWrites + n, [](const OvlWrite &a, const OvlWrite &b) { return a.us < b.us; });
+		double delay = 0.0;
+		unsigned int waits = 0;
+		for (int i = 0; i < n; i++) {
+			const double t = ovlSyncCallArmed + ovlWrites[i].us / 1e6 + delay;
+			const double readAt = ovlLastReadArmed[ovlWrites[i].page];
+			if (readAt > t) {
+				delay += readAt - t;
+				waits++;
+			}
+		}
+		const double savedMs = std::max(syncWait - delay, 0.0) * 1000.0;
+		OvlSimTally &m = ovlSim;
+		m.windows++;
+		m.waits += waits;
+		m.writes += n;
+		m.syncWaitMs += syncWait * 1000.0;
+		m.delayMs += delay * 1000.0;
+		m.savedMs += savedMs;
+		m.hist[savedMs < 1.0 ? 0 : savedMs < 5.0 ? 1 : savedMs < 10.0 ? 2 : savedMs < 20.0 ? 3 : 4]++;
+	}
 }
 
 void OnOvlArm() {
@@ -1383,7 +1455,12 @@ void OnOvlArm() {
 		std::lock_guard<std::mutex> guard(hzLock);
 		memcpy(ovlArmedType, ovlAccum, sizeof(ovlAccum));
 		memset(ovlAccum, 0, sizeof(ovlAccum));
+		memcpy(ovlLastReadArmed, ovlLastRead, sizeof(ovlLastRead));
+		ovlGeFirst = ovlGeLast = 0.0;
 	}
+	ovlSyncCallArmed = ovlSyncCallTime;
+	ovlSyncCallTime = 0.0;
+	ovlWriteCount.store(0, std::memory_order_relaxed);
 	int total = 0;
 	for (int t = 0; t < HZ_COUNT; t++)
 		ovlArmPages[t] = 0;
@@ -1422,6 +1499,78 @@ static void WriteOvl(FILE *f, double t, double s) {
 	fprintf(f, "%7.1f %-6s %4s %9.1f %9.3f %6s  %-8s runs=%.0f faults=%.0f safe<1ms=%u 1-5=%u 5-10=%u 10-20=%u >=20=%u\n", t, "ovl", "=",
 		k.windows / s, k.armMs / w, "-", "arm", k.runs / w, k.faults / w, k.hist[0], k.hist[1], k.hist[2], k.hist[3], k.hist[4]);
 	k = OvlTally{};
+	OvlSimTally &m = ovlSim;
+	const double mw = m.windows ? (double)m.windows : 1.0;
+	fprintf(f, "%7.1f %-6s %4s %9.1f %9.2f %6.1f  %-8s delay=%.2fms saved=%.2fms waits=%.1f writes=%.0f saved<1ms=%u 1-5=%u 5-10=%u 10-20=%u >=20=%u\n",
+		t, "ovlsim", "=", m.windows / s, m.syncWaitMs / mw, m.syncWaitMs > 0.0 ? m.savedMs * 100.0 / m.syncWaitMs : 0.0, "sim",
+		m.delayMs / mw, m.savedMs / mw, m.waits / mw, m.writes / mw, m.hist[0], m.hist[1], m.hist[2], m.hist[3], m.hist[4]);
+	m = OvlSimTally{};
+}
+
+// ---- Crash report (/opt/davpsp/davpsp_crash.txt, first crash only) ----
+static void WriteCrashReport(int sig, void *infoPtr, void *ctxPtr) {
+	static std::atomic<bool> written{ false };
+	if (written.exchange(true))
+		return;
+	FILE *c = fopen(CRASH_PATH, "w");
+	if (!c)
+		return;
+	setvbuf(c, nullptr, _IONBF, 0);  // a second fault while walking frames must not lose what was written
+	const siginfo_t *info = (const siginfo_t *)infoPtr;
+	char tname[32] = "?";
+	pthread_getname_np(pthread_self(), tname, sizeof(tname));
+	bool libc = false;
+	fprintf(c, "signal %d (%s) code %d addr %p thread %s ge_worker=%d\n", sig, strsignal(sig), info ? info->si_code : 0,
+		info ? info->si_addr : nullptr, tname, GeWorker::OnWorker() ? 1 : 0);
+	if (currentMIPS)
+		fprintf(c, "guest pc %08x ra %08x\n", currentMIPS->pc, currentMIPS->r[MIPS_REG_RA]);
+#if defined(__aarch64__)
+	const ucontext_t *uc = (const ucontext_t *)ctxPtr;
+	if (uc) {
+		const mcontext_t &m = uc->uc_mcontext;
+		const bool inJit = MIPSComp::jit && MIPSComp::jit->CodeInRange((const u8 *)m.pc);
+		fprintf(c, "pc %016llx %s%s\n", (unsigned long long)m.pc, inJit ? "(JIT code) " : "", inJit ? "" : NativeName((uintptr_t)m.pc, &libc).c_str());
+		fprintf(c, "lr %016llx %s\n", (unsigned long long)m.regs[30], NativeName((uintptr_t)m.regs[30], &libc).c_str());
+		fprintf(c, "sp %016llx fault_address %016llx\n", (unsigned long long)m.sp, (unsigned long long)m.fault_address);
+		for (int i = 0; i < 30; i += 2)
+			fprintf(c, "x%-2d %016llx  x%-2d %016llx\n", i, (unsigned long long)m.regs[i], i + 1, (unsigned long long)m.regs[i + 1]);
+		fprintf(c, "backtrace (frame pointers):\n");
+		uintptr_t fp = (uintptr_t)m.regs[29];
+		const uintptr_t sp = (uintptr_t)m.sp;
+		for (int i = 0; i < 40 && fp >= sp && fp < sp + 0x800000 && (fp & 7) == 0; i++) {
+			const uintptr_t next = ((const uintptr_t *)fp)[0];
+			const uintptr_t ret = ((const uintptr_t *)fp)[1];
+			if (!ret)
+				break;
+			fprintf(c, "  #%-2d %016lx %s\n", i, (unsigned long)ret, NativeName(ret, &libc).c_str());
+			if (next <= fp)
+				break;
+			fp = next;
+		}
+	}
+#endif
+	void *bt[48];
+	const int n = backtrace(bt, 48);
+	fprintf(c, "backtrace (unwinder):\n");
+	for (int i = 0; i < n; i++)
+		fprintf(c, "  #%-2d %p %s\n", i, bt[i], NativeName((uintptr_t)bt[i], &libc).c_str());
+	fclose(c);
+}
+
+static void CrashSignal(int sig, siginfo_t *info, void *ctx) {
+	WriteCrashReport(sig, info, ctx);
+	signal(sig, SIG_DFL);
+	raise(sig);
+}
+
+static void InstallCrashReport() {
+	g_crashReportHook = &WriteCrashReport;  // SIGSEGV/SIGBUS the fault handler does not handle
+	struct sigaction sa{};
+	sa.sa_sigaction = &CrashSignal;
+	sa.sa_flags = SA_SIGINFO;
+	sigemptyset(&sa.sa_mask);
+	for (int sig : { SIGILL, SIGABRT, SIGTRAP, SIGFPE })
+		sigaction(sig, &sa, nullptr);
 }
 
 // ---- DAVPSP_RTCSPIN statistics (emulation thread) ----
@@ -1518,8 +1667,9 @@ void OnHazardRead(int type, uint32_t addr, uint32_t size) {
 	if (!size)
 		return;
 	if (ovlProbeOn) {
+		const double now = OvlNow();
 		std::lock_guard<std::mutex> guard(hzLock);
-		OvlMarkLocked(type, addr, size);
+		OvlMarkLocked(type, addr, size, now);
 	}
 	if (!hazardOn)
 		return;
@@ -2116,7 +2266,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 	if (game != lastLoggedGame) {
 		lastLoggedGame = game;
 		fprintf(diagLog, "# game: %s\n", game.c_str());
-		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d hazard=%d stalldecode=%d rtcspin=%d ovlprobe=%d\n",
+		fprintf(diagLog, "# config: build=%s backend=%s res=%dx cpucore=%d cpuclock=%d iotiming=%d force30=%d cheats=%d multithread=%d frameskip=%d autoframeskip=%d skipbuffer=%d depthraster=%d inflight=%d hotpc=%d backjump=%d fwdjump=%d diagoff=%d astretch=%d stallasync=%d bloomhack=%d uberfs=%d ubervs=%d clutskip=%d hwlines=%d depthdiscard=%d stallinl=%u sysdiag=%d hazard=%d stalldecode=%d rtcspin=%d ovlprobe=%d fasttrig=%d\n",
 			PPSSPP_GIT_VERSION, BackendName(g_Config.iGPUBackend), g_Config.iInternalResolution, g_Config.iCpuCore, g_Config.iLockedCPUSpeed,
 			g_Config.iIOTimingMethod, (int)g_Config.bForce30FPS, (int)g_Config.bEnableCheats, (int)g_Config.bRenderMultiThreading,
 			g_Config.iFrameSkip, (int)g_Config.bAutoFrameSkip, (int)g_Config.bSkipBufferEffects, g_Config.iDepthRasterMode,
@@ -2124,7 +2274,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 			getenv("DAVPSP_JIT_BACKJUMP") ? atoi(getenv("DAVPSP_JIT_BACKJUMP")) : 0, getenv("DAVPSP_JIT_FWDJUMP") ? atoi(getenv("DAVPSP_JIT_FWDJUMP")) : 0,
 			getenv("DAVPSP_DIAGOFF") ? atoi(getenv("DAVPSP_DIAGOFF")) : 0, g_Config.bAudioStretch ? 1 : 0, GeWorker::StallAsyncMode(),
 			g_Config.iBloomHack, (int)g_Config.bUberShaderFragment, (int)g_Config.bUberShaderVertex,
-			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, hazardOn ? 1 : 0, EnvInt("DAVPSP_STALLDECODE"), getenv("DAVPSP_RTCSPIN") ? atoi(getenv("DAVPSP_RTCSPIN")) : 20, ovlProbeOn ? 1 : 0);
+			EnvInt("DAVPSP_CLUTSKIP"), (getenv("DAVPSP_HWLINES") && atoi(getenv("DAVPSP_HWLINES")) == 0) ? 0 : 1, EnvInt("DAVPSP_DEPTHDISCARD"), GeWorker::StallInlineMaxBytes(), (getenv("DAVPSP_SYSDIAG") && atoi(getenv("DAVPSP_SYSDIAG")) == 0) ? 0 : 1, hazardOn ? 1 : 0, EnvInt("DAVPSP_STALLDECODE"), getenv("DAVPSP_RTCSPIN") ? atoi(getenv("DAVPSP_RTCSPIN")) : 20, ovlProbeOn ? 1 : 0, VfpuFastTrigEnabled() ? 1 : 0);
 		if (FILE *f = DetailLog())
 			fprintf(f, "# game: %s\n", game.c_str());
 	}
@@ -2188,6 +2338,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteHazard(f, t, secs);
 		WriteOvl(f, t, secs);
 		WriteRtc(f, t, secs);
+		WriteJit(f, t, secs);
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);
@@ -2236,13 +2387,69 @@ void CountedInterpret(Memory::Opcode op) {
 	}
 }
 
-void OnJitBlockCompiled() {
+// ---- JIT compile / invalidation detail (jit lines) ----
+static std::unordered_map<uint32_t, unsigned int> jitAddrInterval;  // guest address -> compiles this interval
+static std::unordered_map<uint32_t, unsigned int> jitAddrRun;       // guest address -> compiles this run
+static unsigned int jitRecompiles;                                   // compiles of an address already compiled this run
+static double jitCompileMs;
+struct JitInvCaller {
+	unsigned int calls, blocks;
+};
+static std::unordered_map<uintptr_t, JitInvCaller> jitInvCallers;
+static thread_local uintptr_t jitInvCaller = 0;
+
+void OnJitBlockCompiled(uint32_t guestAddr) {
 	jitBlocksCompiled++;
 	jitBlocksTotal++;
+	jitAddrInterval[guestAddr]++;
+	if (jitAddrRun[guestAddr]++ > 0)
+		jitRecompiles++;
+}
+
+void OnJitInvalidateBegin(uintptr_t caller) {
+	jitInvCaller = caller;
+	jitInvCallers[caller].calls++;
+}
+
+void OnJitInvalidateEnd() {
+	jitInvCaller = 0;
+}
+
+void OnJitCompileTime(double ms) {
+	jitCompileMs += ms;
+}
+
+static void WriteJit(FILE *f, double t, double s) {
+	unsigned int compiles = 0;
+	for (const auto &it : jitAddrInterval)
+		compiles += it.second;
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6.1f  %-8s addrs/s=%.0f blocks_run=%zu\n", t, "jit", "=", compiles / s, jitCompileMs / s,
+		compiles ? jitRecompiles * 100.0 / compiles : 0.0, "compiles", jitAddrInterval.size() / s, jitAddrRun.size());
+	std::vector<std::pair<uint32_t, unsigned int>> addrs(jitAddrInterval.begin(), jitAddrInterval.end());
+	std::sort(addrs.begin(), addrs.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+	for (int i = 0; i < (int)addrs.size() && i < 6; i++) {
+		const std::string name = g_symbolMap ? g_symbolMap->GetLabelString(g_symbolMap->GetFunctionStart(addrs[i].first)) : std::string();
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6s  %08x run=%u %s\n", t, "jitadr", i + 1, addrs[i].second / s, "-", "-", addrs[i].first,
+			jitAddrRun[addrs[i].first], name.c_str());
+	}
+	std::vector<std::pair<uintptr_t, JitInvCaller>> inv(jitInvCallers.begin(), jitInvCallers.end());
+	std::sort(inv.begin(), inv.end(), [](const auto &a, const auto &b) { return a.second.blocks != b.second.blocks ? a.second.blocks > b.second.blocks : a.second.calls > b.second.calls; });
+	for (int i = 0; i < (int)inv.size() && i < 6; i++) {
+		bool libc = false;
+		const std::string name = NativeName(inv[i].first, &libc);
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6s  blocks/s=%.0f %s\n", t, "jitinv", i + 1, inv[i].second.calls / s, "-", "-",
+			inv[i].second.blocks / s, name.c_str());
+	}
+	jitAddrInterval.clear();
+	jitInvCallers.clear();
+	jitRecompiles = 0;
+	jitCompileMs = 0.0;
 }
 
 void OnJitBlockDestroyed() {
 	jitBlocksDestroyed++;
+	if (jitInvCaller)
+		jitInvCallers[jitInvCaller].blocks++;
 }
 
 void OnJitCacheClear() {

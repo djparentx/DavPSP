@@ -1858,6 +1858,8 @@ u32 GPUCommonHW::DrawSync(int mode) {
 		gpuStats.numDrawSyncs++;
 		return PSP_GE_LIST_DRAWING;
 	}
+	if (mode == 0)
+		perf::OnOvlSyncCall();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE)
 	GeWorker::Barrier("DrawSync");
 	drawEngineCommon_->FlushQueuedDepth();
 	if (mode == 0)

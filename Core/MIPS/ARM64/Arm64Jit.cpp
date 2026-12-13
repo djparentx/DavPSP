@@ -28,6 +28,7 @@
 
 #include "Core/Reporting.h"
 #include "Core/PerfCounters.h"
+#include "Common/TimeUtil.h"
 #include "Core/Config.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
@@ -244,6 +245,11 @@ void Arm64Jit::CompileDelaySlot(int flags) {
 
 void Arm64Jit::Compile(u32 em_address) {
 	PROFILE_THIS_SCOPE("jitc");
+	// TEMPORARY diagnostics: compile time per second.
+	struct CompileTimer {
+		double start = time_now_d();
+		~CompileTimer() { perf::OnJitCompileTime((time_now_d() - start) * 1000.0); }
+	} compileTimer;
 
 	if (!Memory::IsValid4AlignedAddress(em_address)) {
 		Core_ExecException(em_address, em_address, ExecExceptionType::JUMP);

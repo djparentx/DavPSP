@@ -64,6 +64,8 @@ float vfpu_sqrt(float a);
 float vfpu_rsqrt(float a);
 
 extern float vfpu_exp2(float);
+// DavPSP: DAVPSP_FASTTRIG=1 (TEMPORARY switch): non-table approximations for vsin/vcos/vasin/vexp2.
+bool VfpuFastTrigEnabled();
 extern float vfpu_rexp2(float);
 extern float vfpu_log2(float);
 extern float vfpu_rcp(float);
