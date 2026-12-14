@@ -75,6 +75,7 @@ public:
 		}
 
 		GeInterruptData intrdata = ge_pending_cb.front();
+		GeWorker::LogEvent("intr.run", intrdata.listid, intrdata.pc, intrdata.cmd);  // TEMPORARY diagnostics
 		DisplayList* dl = gpu->getList(intrdata.listid);
 
 		if (dl == NULL) {
@@ -157,6 +158,7 @@ public:
 	void handleResult(PendingInterrupt& pend) override {
 		GeWorker::Barrier("GeIntr.handleResult");  // DavPSP GE thread
 		GeInterruptData intrdata = ge_pending_cb.front();
+		GeWorker::LogEvent("intr.result", intrdata.listid, intrdata.pc, intrdata.cmd);  // TEMPORARY diagnostics
 		ge_pending_cb.pop_front();
 
 		DisplayList* dl = gpu->getList(intrdata.listid);
@@ -279,6 +281,7 @@ void __GeShutdown() {
 bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
 	// DavPSP GE thread: CoreTiming is not thread-safe, so the GE thread defers this to the emulation thread.
 	if (GeWorker::OnWorker()) {
+		GeWorker::LogEvent("sync.defer", id, (uint32_t)type, 0);  // TEMPORARY diagnostics
 		GeWorker::Defer([=]() { __GeTriggerSync(type, id, atTicks); });
 		return true;
 	}
@@ -296,6 +299,7 @@ bool __GeTriggerSync(GPUSyncType type, int id, u64 atTicks) {
 bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	// DavPSP GE thread: deferred to the emulation thread (pending interrupt list and CoreTiming event, in order).
 	if (GeWorker::OnWorker()) {
+		GeWorker::LogEvent("intr.defer", listid, pc, Memory::ReadUnchecked_U32(pc - 4));  // TEMPORARY diagnostics
 		GeWorker::Defer([=]() { __GeTriggerInterrupt(listid, pc, atTicks); });
 		return true;
 	}
@@ -303,6 +307,7 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	intrdata.listid = listid;
 	intrdata.pc = pc;
 	intrdata.cmd = Memory::ReadUnchecked_U32(pc - 4) >> 24;
+	GeWorker::LogEvent("intr.raise", listid, pc, Memory::ReadUnchecked_U32(pc - 4));  // TEMPORARY diagnostics
 
 	ge_pending_cb.push_back(intrdata);
 

@@ -70,6 +70,7 @@ static thread_local bool t_onWorker;
 
 static std::mutex g_deferLock;
 static std::vector<std::function<void()>> g_deferred;
+static std::vector<std::function<void()>> g_deferredAtAdvance;  // g_deferLock, DAVPSP_STALLASYNC=6
 static std::atomic<bool> g_hasDeferred{ false };
 // Deferred calls queued and not yet finished running. g_hasDeferred goes false when DrainDeferred takes the calls,
 // before they run; HasDeferred needs "not yet run" (a GE interrupt is raised only when its call runs).
@@ -114,7 +115,7 @@ void Configure(bool vulkan) {
 	g_spinUs = spin ? std::max(0, std::min(atoi(spin), 1000)) : 0;
 	const char *stall = getenv("DAVPSP_STALLASYNC");
 	g_stallAsync = stall ? atoi(stall) : 0;
-	if (g_stallAsync < 0 || g_stallAsync > 5)
+	if (g_stallAsync < 0 || g_stallAsync > 6)
 		g_stallAsync = 0;
 }
 
@@ -366,18 +367,70 @@ void Defer(std::function<void()> fn) {
 	g_hasDeferred.store(true, std::memory_order_release);
 }
 
-void DrainDeferred() {
+void DeferAtAdvance(std::function<void()> fn) {
+	std::lock_guard<std::mutex> guard(g_deferLock);
+	g_deferredAtAdvance.push_back(std::move(fn));
+	g_deferOutstanding.fetch_add(1, std::memory_order_release);
+	g_hasDeferred.store(true, std::memory_order_release);
+}
+
+// TEMPORARY diagnostics: the barrier site draining, for the event log.
+static thread_local const char *t_drainSite = "drain";
+
+// atAdvance: called from CoreTiming::Advance (also runs the DeferAtAdvance calls, after the others).
+void DrainDeferred(bool atAdvance) {
 	if (!g_hasDeferred.load(std::memory_order_acquire))
 		return;
-	std::vector<std::function<void()>> calls;
+	std::vector<std::function<void()>> calls, advCalls;
 	{
 		std::lock_guard<std::mutex> guard(g_deferLock);
 		calls.swap(g_deferred);
-		g_hasDeferred.store(false, std::memory_order_release);
+		if (atAdvance)
+			advCalls.swap(g_deferredAtAdvance);
+		g_hasDeferred.store(!g_deferredAtAdvance.empty(), std::memory_order_release);
 	}
+	if (calls.empty() && advCalls.empty())
+		return;
+	LogEvent(atAdvance ? "drain@Advance" : t_drainSite, -1, (uint32_t)calls.size(), (uint32_t)advCalls.size());  // TEMPORARY diagnostics
 	for (auto &fn : calls) {
 		fn();
 		g_deferOutstanding.fetch_sub(1, std::memory_order_release);
+	}
+	for (auto &fn : advCalls) {
+		fn();
+		g_deferOutstanding.fetch_sub(1, std::memory_order_release);
+	}
+}
+
+// TEMPORARY diagnostics: GE event ring for the hang report.
+struct GeEvent {
+	double t;
+	const char *what;
+	int list;
+	uint32_t a, b;
+	bool worker;
+};
+static GeEvent g_events[1024];
+static std::atomic<uint32_t> g_eventNext{ 0 };
+
+void LogEvent(const char *what, int list, uint32_t a, uint32_t b) {
+	GeEvent &e = g_events[g_eventNext.fetch_add(1, std::memory_order_relaxed) & 1023];
+	e.t = time_now_d();
+	e.what = what;
+	e.list = list;
+	e.a = a;
+	e.b = b;
+	e.worker = t_onWorker;
+}
+
+void DumpEvents(FILE *f) {
+	const uint32_t n = g_eventNext.load(std::memory_order_acquire);
+	const uint32_t have = std::min<uint32_t>(n, 1024);
+	const double now = time_now_d();
+	fprintf(f, "GE events, oldest first (s before the report, thread E = emulation / G = GE, event, list, a, b):\n");
+	for (uint32_t k = have; k > 0; k--) {
+		const GeEvent &e = g_events[(n - k) & 1023];
+		fprintf(f, "  %9.4f  %c  %-14s %3d  %08x %08x\n", now - e.t, e.worker ? 'G' : 'E', e.what ? e.what : "?", e.list, e.a, e.b);
 	}
 }
 
@@ -393,7 +446,9 @@ void Barrier(const char *who) {
 		waitMs = (time_now_d() - start) * 1000.0;
 		g_frameBarrierMs += waitMs;
 	}
+	t_drainSite = who;  // TEMPORARY diagnostics
 	DrainDeferred();
+	t_drainSite = "drain";
 	std::lock_guard<std::mutex> guard(g_statLock);
 	BarrierTally &tally = g_barrierStats[who];
 	tally.calls++;
@@ -418,7 +473,9 @@ void Stop() {
 	// Calls deferred by the last work would schedule CoreTiming events after shutdown: drop them.
 	std::lock_guard<std::mutex> guard(g_deferLock);
 	g_deferOutstanding.fetch_sub((int)g_deferred.size(), std::memory_order_release);
+	g_deferOutstanding.fetch_sub((int)g_deferredAtAdvance.size(), std::memory_order_release);
 	g_deferred.clear();
+	g_deferredAtAdvance.clear();
 	g_hasDeferred.store(false, std::memory_order_release);
 }
 
@@ -1029,8 +1086,10 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		const bool segHash = segBytes != 0 && segBytes <= 65536;
 		const uint64_t segHashValue = segHash ? XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) : 0;
 		GeWorker::OnStallSegment(segWrapped, segBytes, segHash);
-		const bool deferIfPending = stallMode == 5;
-		GeWorker::Queue([this, listid, stall, ticks, segHash, segStart, segBytes, segHashValue, deferIfPending]() {
+		const bool deferIfPending = stallMode >= 5;
+		const bool deferAtAdvance = stallMode == 6;
+		GeWorker::LogEvent("stall.q", listid, newstall, (uint32_t)stallMode);  // TEMPORARY diagnostics
+		GeWorker::Queue([this, listid, stall, ticks, segHash, segStart, segBytes, segHashValue, deferIfPending, deferAtAdvance]() {
 			if (segHash && XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) != segHashValue)
 				GeWorker::OnStallRewrite();  // TEMPORARY diagnostics
 			DisplayList &dl = dls[listid];
@@ -1042,10 +1101,16 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 			// the continuation waits for it too. Crisis Core hung in modes 1 and 3, where the list went on first.
 			if (deferIfPending && GeWorker::HasDeferred()) {
 				GeWorker::OnStall5Deferred();  // TEMPORARY diagnostics
-				GeWorker::Defer([this]() { ProcessDLQueue(); });
+				GeWorker::LogEvent(deferAtAdvance ? "stall.defadv" : "stall.defer", listid, stall, (uint32_t)dl.state);  // TEMPORARY diagnostics
+				if (deferAtAdvance)
+					GeWorker::DeferAtAdvance([this]() { GeWorker::LogEvent("cont.run", currentList ? (int)(currentList - dls) : -1, 0, 0); ProcessDLQueue(); });
+				else
+					GeWorker::Defer([this]() { GeWorker::LogEvent("cont.run", currentList ? (int)(currentList - dls) : -1, 0, 0); ProcessDLQueue(); });
 				return;
 			}
+			GeWorker::LogEvent("stall.run", listid, stall, (uint32_t)dl.state);  // TEMPORARY diagnostics
 			ProcessDLQueueImpl(ticks);
+			GeWorker::LogEvent("stall.done", listid, dl.pc, (uint32_t)dl.state);  // TEMPORARY diagnostics
 		});
 		const bool pending = GeWorker::HasDeferred();
 		GeWorker::OnStallAsync(GeWorker::IsBusy(), pending);  // TEMPORARY diagnostics
@@ -1057,6 +1122,7 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	if (GeWorker::Enabled() && !GeWorker::OnWorker())
 		GeWorker::OnStallSegment(segWrapped, segBytes, false);  // TEMPORARY diagnostics
 	GeWorker::Barrier("UpdateStall");  // DavPSP GE thread
+	GeWorker::LogEvent("stall.wait", listid, newstall, 0);  // TEMPORARY diagnostics
 	*runList = false;
 	if (listid < 0 || listid >= DisplayListMaxCount || dls[listid].state == PSP_GE_DL_STATE_NONE)
 		return SCE_KERNEL_ERROR_INVALID_ID;
@@ -1335,6 +1401,7 @@ void GPUCommon::DebugDumpLists(FILE *f) {
 DLResult GPUCommon::ProcessDLQueue() {
 	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
 		GeWorker::Barrier("ProcessDLQueue");
+		GeWorker::LogEvent("pdlq", currentList ? (int)(currentList - dls) : -1, runStallInline_ ? 1 : 0, 0);  // TEMPORARY diagnostics
 		if (runStallInline_) {
 			// Continuation after sceGeListUpdateStallAddr (see UpdateStall): run here, the GE thread is idle.
 			runStallInline_ = false;
@@ -2167,6 +2234,7 @@ void GPUCommon::InterruptStart(int listid) {
 
 void GPUCommon::InterruptEnd(int listid) {
 	GeWorker::Barrier("InterruptEnd");  // DavPSP GE thread
+	GeWorker::LogEvent("intr.end", listid, listid >= 0 && listid < DisplayListMaxCount ? (uint32_t)dls[listid].state : 0xFFFFFFFF, 0);  // TEMPORARY diagnostics
 	interruptRunning = false;
 	isbreak = false;
 

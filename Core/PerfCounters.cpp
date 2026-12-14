@@ -320,8 +320,9 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 		fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  spin/s=%.0f spin_us=%d\n", t, "gespin", "-", wakes / s, spinMs / s, "-", spinHits / s, GeWorker::SpinUs());
 	}
 	// TEMPORARY diagnostics: texture builds per second (texbld): count = builds/s, ms = build ms/s, then the parts ms/s and new VMA blocks/s.
-	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  create_ms=%.2f push_ms=%.2f dec_ms=%.2f vma/s=%.1f vma_mb/s=%.1f\n", t, "texbld", "-", secTexCount / s, secTexNs / 1000000.0 / s, "-",
-		secCreateNs / 1000000.0 / s, secPushNs / 1000000.0 / s, secDecodeNs / 1000000.0 / s, secVmaBlocks / s, secVmaBytes / 1048576.0 / s);
+	const uint32_t vmaFrees = g_vmaFrees.exchange(0, std::memory_order_relaxed);
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  create_ms=%.2f push_ms=%.2f dec_ms=%.2f vma/s=%.1f vma_mb/s=%.1f vma_free/s=%.1f\n", t, "texbld", "-", secTexCount / s, secTexNs / 1000000.0 / s, "-",
+		secCreateNs / 1000000.0 / s, secPushNs / 1000000.0 / s, secDecodeNs / 1000000.0 / s, secVmaBlocks / s, secVmaBytes / 1048576.0 / s, vmaFrees / s);
 	secTexCount = secTexNs = secCreateNs = secPushNs = secDecodeNs = secVmaBytes = secVmaBlocks = 0;
 	{
 		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
@@ -408,7 +409,7 @@ static FILE *DetailLog() {
 			g_gpuStepCallback = &OnGpuStep;
 			g_gpuStepDepthCallback = &OnGpuStepDepth;
 			g_gpuDepthReadCallback = &OnGpuDepthRead;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 to 4): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode. stall4 (mode 4): count = stall updates that waited instead per second, by reason: segment = first update, wrapped or over 64 KB; command = SIGNAL/FINISH/END/CALL/JUMP/BJUMP/RET/TRANSFERSTART released; interrupt = a GE interrupt not yet delivered; list = not waiting at the old stall; posted = GE thread busy with work queued after a barrier; otherlist = GE thread busy with another list. deferred/s (mode 5): continuations the GE thread handed back to the emulation thread because a GE interrupt or sync was still undelivered. gespin: count = jobs/s that had to wake the sleeping GE thread, ms = GE thread ms/s spent spinning (DAVPSP_GESPIN=us), spin/s = times the spin caught a new job.\n");
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 to 4): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode. stall4 (mode 4): count = stall updates that waited instead per second, by reason: segment = first update, wrapped or over 64 KB; command = SIGNAL/FINISH/END/CALL/JUMP/BJUMP/RET/TRANSFERSTART released; interrupt = a GE interrupt not yet delivered; list = not waiting at the old stall; posted = GE thread busy with work queued after a barrier; otherlist = GE thread busy with another list. deferred/s (mode 5): continuations the GE thread handed back to the emulation thread because a GE interrupt or sync was still undelivered. drawst: hardware-transform draws per render target (top 6 by draws), count = draws/s, fb = render target address, then per second: vertices, draws whose fragment shader discards for alpha test or color test, writes alpha 0 instead of discarding (d2z), blends, tests depth, writes depth, uses stencil. gespin: count = jobs/s that had to wake the sleeping GE thread, ms = GE thread ms/s spent spinning (DAVPSP_GESPIN=us), spin/s = times the spin caught a new job.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
@@ -1223,6 +1224,43 @@ void OnClutTexture(int texFormat) {
 		clutTexBinds[texFormat - 4]++;
 }
 
+// TEMPORARY diagnostics (drawst lines): hardware-transform draws per render target (GE thread), written per second.
+struct DrawStateTally {
+	uint64_t draws = 0, verts = 0, alphaTest = 0, colorTest = 0, discardToZero = 0, blend = 0, depthTest = 0, depthWrite = 0, stencil = 0;
+};
+static std::mutex drawStateLock;
+static std::map<uint32_t, DrawStateTally> drawStates;
+
+void OnDrawState(uint32_t fbAddr, bool alphaTest, bool colorTest, bool discardToZero, bool blend, bool depthTest, bool depthWrite, bool stencil, int vertexCount) {
+	std::lock_guard<std::mutex> guard(drawStateLock);
+	DrawStateTally &d = drawStates[fbAddr & 0x0FFFFFFF];
+	d.draws++;
+	d.verts += vertexCount > 0 ? vertexCount : 0;
+	d.alphaTest += alphaTest;
+	d.colorTest += colorTest;
+	d.discardToZero += discardToZero;
+	d.blend += blend;
+	d.depthTest += depthTest;
+	d.depthWrite += depthWrite;
+	d.stencil += stencil;
+}
+
+static void WriteDrawStates(FILE *f, double t, double s) {
+	std::vector<std::pair<uint32_t, DrawStateTally>> v;
+	{
+		std::lock_guard<std::mutex> guard(drawStateLock);
+		v.assign(drawStates.begin(), drawStates.end());
+		drawStates.clear();
+	}
+	std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second.draws > b.second.draws; });
+	for (size_t i = 0; i < v.size() && i < 6; i++) {
+		const DrawStateTally &d = v[i].second;
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9s %6s  fb=%08x verts/s=%.0f alpha/s=%.0f color/s=%.0f d2z/s=%.0f blend/s=%.0f zt/s=%.0f zw/s=%.0f sten/s=%.0f\n",
+			t, "drawst", (int)i + 1, d.draws / s, "-", "-", v[i].first, d.verts / s, d.alphaTest / s, d.colorTest / s, d.discardToZero / s,
+			d.blend / s, d.depthTest / s, d.depthWrite / s, d.stencil / s);
+	}
+}
+
 // TEMPORARY diagnostics (hitch columns): textures built since the last host frame (GE thread or emulation thread).
 static std::atomic<uint32_t> texBuildCount{ 0 };
 static std::atomic<uint64_t> texBuildPixels{ 0 };
@@ -1669,6 +1707,7 @@ static void WriteHangReport(double sinceFlip) {
 		GeWorker::HasDeferred() ? 1 : 0, GeWorker::StallAsyncMode());
 	if (gpu)
 		gpu->DebugDumpLists(h);
+	GeWorker::DumpEvents(h);  // TEMPORARY diagnostics
 	const uint32_t n = traceNext.load(std::memory_order_acquire);
 	const uint32_t have = std::min<uint32_t>(n, TRACE_SIZE);
 	std::map<std::string, unsigned int> counts;
@@ -2514,6 +2553,7 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteJit(f, t, secs);
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
+		WriteDrawStates(f, t, secs);  // TEMPORARY diagnostics (drawst lines)
 		WriteHotPc(f, t);
 		WriteHotGe(f, t);
 		fflush(f);

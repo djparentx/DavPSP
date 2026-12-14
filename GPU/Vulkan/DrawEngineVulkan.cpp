@@ -347,6 +347,11 @@ void DrawEngineVulkan::Flush() {
 			shaderManager_->GetShaders(prim, dec_->VertexType(), &vshader, &fshader, &gshader, pipelineState_, true, useHWTessellation_, decOptions_.expandAllWeightsToFloat, applySkinInDecode_);
 			_dbg_assert_msg_(vshader->UseHWTransform(), "Bad vshader");
 			pipeline = pipelineManager_->GetOrCreatePipeline(renderManager, pipelineLayout_, pipelineKey_, &dec_->decFmt, vshader, fshader, gshader, true, 0, framebufferManager_->GetMSAALevel(), false);
+			if (fshader) {  // TEMPORARY diagnostics (drawst lines): shader and pipeline bits for the draws until the next change
+				const FShaderID &fid = fshader->GetID();
+				diagDrawBits_ = (fid.Bit(FS_BIT_ALPHA_TEST) ? 1 : 0) | (fid.Bit(FS_BIT_COLOR_TEST) ? 2 : 0) | (fid.Bit(FS_BIT_TEST_DISCARD_TO_ZERO) ? 4 : 0) |
+					(pipelineKey_.blendEnable ? 8 : 0) | (pipelineKey_.depthTestEnable ? 16 : 0) | (pipelineKey_.depthWriteEnable ? 32 : 0) | (pipelineKey_.stencilTestEnable ? 64 : 0);
+			}
 			}
 			if (!pipeline || !pipeline->pipeline) {
 				// Already logged, let's bail out.
@@ -371,6 +376,11 @@ void DrawEngineVulkan::Flush() {
 			gstate_c.Dirty(dirtyRequiresRecheck_);
 			dirtyRequiresRecheck_ = 0;
 			lastPipeline_ = pipeline;
+		}
+		{  // TEMPORARY diagnostics (drawst lines): one hardware-transform draw
+			const VirtualFramebuffer *vfb = framebufferManager_->GetCurrentRenderVFB();
+			perf::OnDrawState(vfb ? vfb->fb_address : 0, diagDrawBits_ & 1, diagDrawBits_ & 2, diagDrawBits_ & 4, diagDrawBits_ & 8, diagDrawBits_ & 16,
+				diagDrawBits_ & 32, diagDrawBits_ & 64, vertexCount);
 		}
 		}
 		lastPrim_ = prim;

@@ -10513,6 +10513,8 @@ public:
 
 private:
     VkDeviceSize m_PreferredLargeHeapBlockSize;
+    // DavPSP (TEMPORARY diagnostics, DAVPSP_VMABLOCKMB): preferredLargeHeapBlockSize was set, use it for small heaps too.
+    bool m_PreferredBlockSizeSet = false;
 
     VkPhysicalDevice m_PhysicalDevice;
     VMA_ATOMIC_UINT32 m_CurrentFrameIndex;
@@ -13128,6 +13130,7 @@ VmaAllocator_T::VmaAllocator_T(const VmaAllocatorCreateInfo* pCreateInfo) :
 
     m_PreferredLargeHeapBlockSize = (pCreateInfo->preferredLargeHeapBlockSize != 0) ?
         pCreateInfo->preferredLargeHeapBlockSize : static_cast<VkDeviceSize>(VMA_DEFAULT_LARGE_HEAP_BLOCK_SIZE);
+    m_PreferredBlockSizeSet = pCreateInfo->preferredLargeHeapBlockSize != 0;
 
     m_GlobalMemoryTypeBits = CalculateGlobalMemoryTypeBits();
 
@@ -13503,7 +13506,7 @@ VkDeviceSize VmaAllocator_T::CalcPreferredBlockSize(uint32_t memTypeIndex)
     const uint32_t heapIndex = MemoryTypeIndexToHeapIndex(memTypeIndex);
     const VkDeviceSize heapSize = m_MemProps.memoryHeaps[heapIndex].size;
     const bool isSmallHeap = heapSize <= VMA_SMALL_HEAP_MAX_SIZE;
-    return VmaAlignUp(isSmallHeap ? (heapSize / 8) : m_PreferredLargeHeapBlockSize, (VkDeviceSize)32);
+    return VmaAlignUp(isSmallHeap && !m_PreferredBlockSizeSet ? (heapSize / 8) : m_PreferredLargeHeapBlockSize, (VkDeviceSize)32);
 }
 
 VkResult VmaAllocator_T::AllocateMemoryOfType(

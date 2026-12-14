@@ -118,6 +118,9 @@ void OnDrawFlush(void *caller);
 #endif
 // The flushed draw used software transform; prim type and whether lighting was on.
 void OnSoftDraw(int prim, bool lighting);
+// TEMPORARY diagnostics (drawst lines), GE thread: one hardware-transform draw into the render target at fbAddr, with the
+// fragment shader discarding for alpha test / color test, or writing alpha 0 instead (discardToZero), and pipeline state.
+void OnDrawState(uint32_t fbAddr, bool alphaTest, bool colorTest, bool discardToZero, bool blend, bool depthTest, bool depthWrite, bool stencil, int vertexCount);
 // Why a software-transform draw could not use hardware transform (first reason that holds), with its vertex count.
 enum SoftXformReason { SWXF_CONFIG = 0, SWXF_THROUGH, SWXF_RECT, SWXF_POINTS, SWXF_LINES, SWXF_FLAT, SWXF_COUNT };
 void OnSoftXform(int reason, int verts);

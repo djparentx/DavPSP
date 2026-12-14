@@ -15,6 +15,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdio>
 #include <functional>
 
 // DavPSP: display list processing (GPUCommon::ProcessDLQueue) on its own thread, behind DAVPSP_GE_THREAD=1 (Vulkan only).
@@ -41,8 +42,13 @@ bool IsBusy();
 bool OnWorker();
 // Worker: run fn on the emulation thread at the next barrier or CoreTiming::Advance, in order.
 void Defer(std::function<void()> fn);
+// Worker (DAVPSP_STALLASYNC=6): as Defer, but run only by the drain in CoreTiming::Advance, never inside a barrier.
+void DeferAtAdvance(std::function<void()> fn);
 // Emulation thread: runs the deferred calls. Cheap when there are none.
-void DrainDeferred();
+void DrainDeferred(bool atAdvance = false);
+// TEMPORARY diagnostics: ring of the last 1024 GE thread events (any thread), dumped into the hang report.
+void LogEvent(const char *what, int list, uint32_t a, uint32_t b);
+void DumpEvents(FILE *f);
 // Emulation thread: WaitIdle + DrainDeferred, counted under who (a string literal). Does nothing on the worker or when off.
 void Barrier(const char *who);
 // Waits idle and ends the thread (GPU_Shutdown). The next Post starts it again.
@@ -63,7 +69,8 @@ int SpinUs();
 // END, CALL, JUMP, BJUMP, RET, TRANSFERSTART) and only while nothing but such updates ran since the last barrier;
 // everything else waits as with 0 (see GPUCommon::StallAsyncSafe),
 // 5 = as 3, but the GE thread continues the list only when nothing it deferred (GE interrupts, syncs) is still waiting for
-// the emulation thread; otherwise it sets the stall and defers the continuation, which then runs after those calls.
+// the emulation thread; otherwise it sets the stall and defers the continuation, which then runs after those calls,
+// 6 = as 5, but the deferred continuation runs only from the drain in CoreTiming::Advance, never inside a barrier.
 int StallAsyncMode();
 // Barriers run on the emulation thread so far. Every post of list work comes after a barrier.
 uint64_t BarrierCount();

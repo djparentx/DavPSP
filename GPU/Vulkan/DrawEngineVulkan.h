@@ -227,6 +227,7 @@ private:
 	DrawEngineVulkanStats stats_{};
 
 	VulkanPipelineRasterStateKey pipelineKey_{};
+	int diagDrawBits_ = 0;  // TEMPORARY diagnostics (drawst lines)
 	VulkanDynamicState dynState_{};
 
 	int tessOffset_ = 0;

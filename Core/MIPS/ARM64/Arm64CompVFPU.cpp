@@ -2353,6 +2353,60 @@ namespace MIPSComp {
 	void Arm64Jit::Comp_Vbfy(MIPSOpcode op) {
 		DISABLE;
 	}
+
+	// DavPSP: vsrt1-4 on a quad with no prefixes; anything else runs Int_Vsrt1-4. Same result as the interpreter:
+	// t = s swizzled yxwz (vsrt1/vsrt3) or wzyx (vsrt2/vsrt4); min = std::min(s, t) = t < s ? t : s,
+	// max = std::max(s, t) = s < t ? t : s. FCMP + FCSEL MI picks the same operand for NaN and -0 (checked on 3M
+	// inputs against the interpreter formulas). Dante's Inferno runs these in its hot loop; no JIT compiled them.
+	// DAVPSP_NOJITVSRT=1 (TEMPORARY switch): interpreter, for comparison.
+	void Arm64Jit::Comp_Vsrt(MIPSOpcode op) {
+		CONDITIONAL_DISABLE(VFPU_VEC);
+		static const bool noJitVsrt = [] { const char *e = getenv("DAVPSP_NOJITVSRT"); return e && atoi(e) != 0; }();
+		if (noJitVsrt || !js.HasNoPrefix() || GetVecSize(op) != V_Quad) {
+			DISABLE;
+		}
+
+		const int sub = (op >> 16) & 0x1F;  // 0 vsrt1, 1 vsrt2, 8 vsrt3, 9 vsrt4
+		static const int swzYXWZ[4] = { 1, 0, 3, 2 };
+		static const int swzWZYX[4] = { 3, 2, 1, 0 };
+		const int *swz = (sub & 1) ? swzWZYX : swzYXWZ;
+		// Lanes that take the max in vsrt1 / vsrt2; vsrt3 / vsrt4 swap min and max.
+		static const bool maxLanes[2][4] = { { false, true, false, true }, { false, false, true, true } };
+		const bool invert = (sub & 8) != 0;
+
+		u8 sregs[4], dregs[4];
+		GetVectorRegs(sregs, V_Quad, _VS);
+		GetVectorRegs(dregs, V_Quad, _VD);
+
+		// Every lane reads two source lanes, so write to temps whenever d shares any register with s.
+		MIPSReg tempregs[4];
+		for (int i = 0; i < 4; ++i) {
+			bool overlap = false;
+			for (int j = 0; j < 4; ++j)
+				overlap = overlap || dregs[i] == sregs[j];
+			tempregs[i] = overlap ? fpr.GetTempV() : dregs[i];
+		}
+
+		for (int i = 0; i < 4; ++i) {
+			const int s = sregs[i];
+			const int t = sregs[swz[i]];
+			fpr.MapDirtyInInV(tempregs[i], s, t);
+			if (maxLanes[sub & 1][i] != invert)
+				fp.FCMP(fpr.V(s), fpr.V(t));  // max: s < t ? t : s
+			else
+				fp.FCMP(fpr.V(t), fpr.V(s));  // min: t < s ? t : s
+			fp.FCSEL(fpr.V(tempregs[i]), fpr.V(t), fpr.V(s), CC_MI);
+		}
+
+		for (int i = 0; i < 4; ++i) {
+			if (dregs[i] != tempregs[i]) {
+				fpr.MapDirtyInV(dregs[i], tempregs[i]);
+				fp.FMOV(fpr.V(dregs[i]), fpr.V(tempregs[i]));
+			}
+		}
+
+		fpr.ReleaseSpillLocksAndDiscardTemps();
+	}
 }
 
 #endif // PPSSPP_ARCH(ARM64)

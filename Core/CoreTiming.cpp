@@ -394,7 +394,7 @@ void ForceCheck()
 void Advance() {
 	PROFILE_THIS_SCOPE("advance");
 	// DavPSP GE thread: GE interrupts and syncs the GE thread deferred become CoreTiming events here.
-	GeWorker::DrainDeferred();
+	GeWorker::DrainDeferred(true);  // DAVPSP_STALLASYNC=6 continuations run here only
 	int cyclesExecuted = slicelength - currentMIPS->downcount;
 	globalTimer += cyclesExecuted;
 	currentMIPS->downcount = slicelength;

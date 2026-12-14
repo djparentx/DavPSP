@@ -128,6 +128,7 @@ public:
 	void Comp_Vocp(MIPSOpcode op) override;
 	void Comp_ColorConv(MIPSOpcode op) override;
 	void Comp_Vbfy(MIPSOpcode op) override;
+	void Comp_Vsrt(MIPSOpcode op) override;
 
 	// Non-NEON: VPFX
 

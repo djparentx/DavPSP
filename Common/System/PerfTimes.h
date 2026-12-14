@@ -75,6 +75,7 @@ inline std::atomic<uint64_t> g_texPushNs{ 0 };
 inline std::atomic<uint64_t> g_texDecodeNs{ 0 };
 inline std::atomic<uint32_t> g_vmaBlocks{ 0 };
 inline std::atomic<uint64_t> g_vmaBlockBytes{ 0 };
+inline std::atomic<uint32_t> g_vmaFrees{ 0 };  // device memory blocks VMA freed (any resource)
 
 inline uint64_t NowNs() {
 	return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
