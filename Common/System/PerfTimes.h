@@ -54,6 +54,17 @@ inline void AddPresent(double seconds) {
 // GPU time per Vulkan step (render pass, copy, blit, readback), from timestamp queries. Set by Core/PerfCounters
 // in the diagnostics build; when set, the Vulkan backend turns timestamps on every frame.
 inline void (*g_gpuStepCallback)(const char *description, double milliseconds) = nullptr;
+// TEMPORARY diagnostics (gpupass depth columns), render thread: per Vulkan render step, what it does with depth and
+// stencil; and, when a later step replaces or reads the depth/stencil a step stored, whether it was read first.
+struct GpuStepDepth {
+	uint32_t draws = 0;
+	uint32_t depthTest = 0;    // draws that compare depth (test on, compare not ALWAYS)
+	uint32_t depthWrite = 0;   // draws that write depth
+	uint32_t stencil = 0;      // draws with the stencil test on
+	int firstClear = -1;       // aspects of a clear before the first draw (VK_IMAGE_ASPECT_*), -1 = a draw came first or none
+};
+inline void (*g_gpuStepDepthCallback)(const char *description, const GpuStepDepth &d) = nullptr;
+inline void (*g_gpuDepthReadCallback)(const char *storedByDescription, bool read) = nullptr;
 
 // VulkanRenderManager::BindFramebufferAsRenderTarget (GE or emulation thread): rebinds of the framebuffer already being
 // rendered (with the number of step commands they scan) and binds that start a new render step.

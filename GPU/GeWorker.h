@@ -52,16 +52,23 @@ void Stop();
 void TakeBarrierStats(const std::function<void(const char *who, unsigned int calls, unsigned int busy, double waitMs)> &cb);
 // Diagnostics: posts, queued jobs and ms the worker ran since the last call; then resets.
 void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs);
+// Diagnostics (DAVPSP_GESPIN): jobs that woke the sleeping GE thread, jobs picked up while spinning, ms spent spinning.
+void TakeSpinStats(unsigned int *wakes, unsigned int *spinHits, double *spinMs);
+int SpinUs();
 
 // DAVPSP_STALLASYNC (read once in Configure): 0 = sceGeListUpdateStallAddr waits for the GE thread (default),
 // 1 = it does not wait, 2 = it does not wait but runs the GE interrupts already deferred before returning,
 // 3 = as 1, but a list already marked NONE/COMPLETED returns INVALID_ID/ALREADY as the waiting path does,
 // 4 = as 3, only for released segments with no command that can end, branch or interrupt the list (SIGNAL, FINISH,
 // END, CALL, JUMP, BJUMP, RET, TRANSFERSTART) and only while nothing but such updates ran since the last barrier;
-// everything else waits as with 0 (see GPUCommon::StallAsyncSafe).
+// everything else waits as with 0 (see GPUCommon::StallAsyncSafe),
+// 5 = as 3, but the GE thread continues the list only when nothing it deferred (GE interrupts, syncs) is still waiting for
+// the emulation thread; otherwise it sets the stall and defers the continuation, which then runs after those calls.
 int StallAsyncMode();
 // Barriers run on the emulation thread so far. Every post of list work comes after a barrier.
 uint64_t BarrierCount();
+// Diagnostics, emulation thread: ms waited in barriers since the last call (hitch columns).
+double TakeFrameBarrierMs();
 // The worker has deferred calls (GE interrupts, syncs) not yet run on the emulation thread.
 bool HasDeferred();
 // Diagnostics, emulation thread: one stall update that did not wait; busy = the worker was still running earlier work,
@@ -73,6 +80,9 @@ void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pendi
 enum Stall4Wait { S4W_SEGMENT, S4W_COMMAND, S4W_INTERRUPT, S4W_LIST, S4W_POSTED, S4W_OTHERLIST, S4W_COUNT };
 void OnStall4Wait(int reason);
 void TakeStall4Stats(unsigned int out[S4W_COUNT]);
+// Diagnostics, GE thread (DAVPSP_STALLASYNC=5): a continuation deferred to the emulation thread.
+void OnStall5Deferred();
+unsigned int TakeStall5Deferred();
 // Diagnostics (stallseg): one sceGeListUpdateStallAddr with the GE thread on. wrapped = the new stall address is below
 // the list's previous one, bytes = size of the released segment (0 when wrapped or unknown), hashed = hashed for the
 // rewrite check (DAVPSP_STALLASYNC=1 or 2, segment up to 64 KB).

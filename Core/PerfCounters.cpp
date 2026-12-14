@@ -224,6 +224,9 @@ static bool detailLogTried;
 struct GpuStepTally {
 	unsigned int count = 0;
 	unsigned long long draws = 0;
+	// TEMPORARY diagnostics (gpupass depth columns)
+	unsigned long long depthTest = 0, depthWrite = 0, stencil = 0;
+	unsigned int clearFirst = 0, clearMask = 0, dsResolved = 0, dsRead = 0;
 	double ms = 0.0;
 };
 static std::mutex gpuStepLock;
@@ -259,6 +262,30 @@ static void OnGpuStep(const char *description, double milliseconds) {
 	gpuStepTotalMs += milliseconds;
 }
 
+static void OnGpuStepDepth(const char *description, const GpuStepDepth &d) {
+	std::string key;
+	SplitDraws(description, key);
+	std::lock_guard<std::mutex> guard(gpuStepLock);
+	GpuStepTally &tally = gpuSteps[key];
+	tally.depthTest += d.depthTest;
+	tally.depthWrite += d.depthWrite;
+	tally.stencil += d.stencil;
+	if (d.firstClear >= 0) {
+		tally.clearFirst++;
+		tally.clearMask |= (unsigned int)d.firstClear;
+	}
+}
+
+static void OnGpuDepthRead(const char *storedByDescription, bool read) {
+	std::string key;
+	SplitDraws(storedByDescription, key);
+	std::lock_guard<std::mutex> guard(gpuStepLock);
+	GpuStepTally &tally = gpuSteps[key];
+	tally.dsResolved++;
+	if (read)
+		tally.dsRead++;
+}
+
 // GE thread (DAVPSP_GE_THREAD=1): barriers by site, top 15 by ms waited; then posts and GE thread run time.
 static void WriteGeBarriers(FILE *f, double t, double s) {
 	if (!GeWorker::Enabled())
@@ -285,6 +312,12 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  wait=%.2fms/s queued/s=%.0f work/job=%.3fms\n", t, "gework", "-", posts / s, workMs / s, "-",
 		totalWait / s, queued / s, (posts + queued) ? workMs / (posts + queued) : 0.0);
 	{
+		unsigned int wakes = 0, spinHits = 0;
+		double spinMs = 0.0;
+		GeWorker::TakeSpinStats(&wakes, &spinHits, &spinMs);
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  spin/s=%.0f spin_us=%d\n", t, "gespin", "-", wakes / s, spinMs / s, "-", spinHits / s, GeWorker::SpinUs());
+	}
+	{
 		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
 		unsigned long long segBytes = 0;
 		GeWorker::TakeStallSegStats(&segCalls, &segWrap, &segBytes, &segHashed, &segRewrite);
@@ -310,8 +343,9 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 	if (GeWorker::StallAsyncMode() != 0) {
 		unsigned int stallCalls = 0, stallBusy = 0, stallPending = 0;
 		GeWorker::TakeStallStats(&stallCalls, &stallBusy, &stallPending);
-		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  busy/s=%.0f pending/s=%.0f mode=%d\n", t, "stallq", "-", stallCalls / s, "-", "-",
-			stallBusy / s, stallPending / s, GeWorker::StallAsyncMode());
+		const unsigned int deferred5 = GeWorker::TakeStall5Deferred();
+		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  busy/s=%.0f pending/s=%.0f mode=%d deferred/s=%.0f\n", t, "stallq", "-", stallCalls / s, "-", "-",
+			stallBusy / s, stallPending / s, GeWorker::StallAsyncMode(), deferred5 / s);
 		if (GeWorker::StallAsyncMode() == 4) {
 			unsigned int w[GeWorker::S4W_COUNT];
 			GeWorker::TakeStall4Stats(w);
@@ -341,8 +375,16 @@ static void WriteGpuSteps(FILE *f, double t, double s) {
 	std::sort(steps.begin(), steps.end(), [](const auto &a, const auto &b) { return a.second.ms > b.second.ms; });
 	for (int i = 0; i < (int)steps.size() && i < 15; i++) {
 		const GpuStepTally &g = steps[i].second;
-		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  draws/s=%.0f %s\n", t, "gpupass", i + 1, g.count / s, g.ms / s,
-			total > 0.0 ? g.ms * 100.0 / total : 0.0, g.draws / s, steps[i].first.c_str());
+		// Depth columns (TEMPORARY diagnostics): dt/dw/st = draws/s that compare depth, write depth, use stencil; clr1 = steps/s whose first
+		// command is a clear, with the union of its aspects (c color, d depth, s stencil); dsread = of the depth/stencil stores of this step
+		// that a later step replaced or read, how many were read first.
+		char aspects[4] = "---";
+		if (g.clearMask & 1) aspects[0] = 'c';
+		if (g.clearMask & 2) aspects[1] = 'd';
+		if (g.clearMask & 4) aspects[2] = 's';
+		fprintf(f, "%7.1f %-6s %4d %9.0f %9.2f %6.1f  draws/s=%.0f dt/s=%.0f dw/s=%.0f st/s=%.0f clr1/s=%.0f:%s dsread=%u/%u %s\n", t, "gpupass", i + 1, g.count / s, g.ms / s,
+			total > 0.0 ? g.ms * 100.0 / total : 0.0, g.draws / s, g.depthTest / s, g.depthWrite / s, g.stencil / s, g.clearFirst / s, aspects,
+			g.dsRead, g.dsResolved, steps[i].first.c_str());
 	}
 	const unsigned int dsPossible = g_dsDiscardPossible.exchange(0, std::memory_order_relaxed);
 	const unsigned int dsApplied = g_dsDiscardApplied.exchange(0, std::memory_order_relaxed);
@@ -358,7 +400,9 @@ static FILE *DetailLog() {
 			unlink(CRASH_PATH);
 			InstallCrashReport();
 			g_gpuStepCallback = &OnGpuStep;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 to 4): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode. stall4 (mode 4): count = stall updates that waited instead per second, by reason: segment = first update, wrapped or over 64 KB; command = SIGNAL/FINISH/END/CALL/JUMP/BJUMP/RET/TRANSFERSTART released; interrupt = a GE interrupt not yet delivered; list = not waiting at the old stall; posted = GE thread busy with work queued after a barrier; otherlist = GE thread busy with another list.\n");
+			g_gpuStepDepthCallback = &OnGpuStepDepth;
+			g_gpuDepthReadCallback = &OnGpuDepthRead;
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 to 4): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode. stall4 (mode 4): count = stall updates that waited instead per second, by reason: segment = first update, wrapped or over 64 KB; command = SIGNAL/FINISH/END/CALL/JUMP/BJUMP/RET/TRANSFERSTART released; interrupt = a GE interrupt not yet delivered; list = not waiting at the old stall; posted = GE thread busy with work queued after a barrier; otherlist = GE thread busy with another list. deferred/s (mode 5): continuations the GE thread handed back to the emulation thread because a GE interrupt or sync was still undelivered. gespin: count = jobs/s that had to wake the sleeping GE thread, ms = GE thread ms/s spent spinning (DAVPSP_GESPIN=us), spin/s = times the spin caught a new job.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
@@ -1171,6 +1215,25 @@ void OnGeSyncEnd() {
 void OnClutTexture(int texFormat) {
 	if (texFormat >= 4 && texFormat <= 7)
 		clutTexBinds[texFormat - 4]++;
+}
+
+// TEMPORARY diagnostics (hitch columns): textures built since the last host frame (GE thread or emulation thread).
+static std::atomic<uint32_t> texBuildCount{ 0 };
+static std::atomic<uint64_t> texBuildPixels{ 0 };
+static std::atomic<uint64_t> texBuildNs{ 0 };
+static std::atomic<uint64_t> texBuildMaxNs{ 0 };
+static std::atomic<uint32_t> texBuildFormats{ 0 };  // bit per GE texture format
+
+void OnTexBuild(int texFormat, int w, int h, double ms) {
+	const uint64_t ns = (uint64_t)(ms * 1000000.0);
+	texBuildCount.fetch_add(1, std::memory_order_relaxed);
+	texBuildPixels.fetch_add((uint64_t)w * h, std::memory_order_relaxed);
+	texBuildNs.fetch_add(ns, std::memory_order_relaxed);
+	uint64_t prev = texBuildMaxNs.load(std::memory_order_relaxed);
+	while (ns > prev && !texBuildMaxNs.compare_exchange_weak(prev, ns, std::memory_order_relaxed)) {
+	}
+	if (texFormat >= 0 && texFormat < 32)
+		texBuildFormats.fetch_or(1u << texFormat, std::memory_order_relaxed);
 }
 
 // "CPU" clock of the model: host time minus GE processing time, plus the waits the model added.
@@ -2042,8 +2105,12 @@ static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 	interpTotalTicks = 0;
 }
 
+// TEMPORARY diagnostics (hitch columns): texture builds in the host frame that just ended (taken in OnHostFrame).
+static uint32_t hitchTexCount, hitchTexFormats;
+static uint64_t hitchTexPixels, hitchTexNs, hitchTexMaxNs;
+
 // A host frame took longer than HITCH_MS: log its largest profiler categories.
-static void WriteHitch(double frameMs) {
+static void WriteHitch(double frameMs, double barrierMs) {
 	FILE *f = DetailLog();
 	if (!f || !diagLog)
 		return;
@@ -2074,6 +2141,22 @@ static void WriteHitch(double frameMs) {
 	char extra[64];
 	snprintf(extra, sizeof(extra), " jitblocks=%llu", jitBlocksTotal - jitBlocksAtHostFrame);
 	top += extra;
+	// Textures built and emulation-thread barrier waits in this host frame (TEMPORARY diagnostics). The counters are
+	// taken every host frame in OnHostFrame; these are the values for the frame that just ended.
+	{
+		char tex[160];
+		std::string fmts;
+		for (int i = 0; i < 32; i++) {
+			if (hitchTexFormats & (1u << i)) {
+				if (!fmts.empty())
+					fmts += ",";
+				fmts += std::to_string(i);
+			}
+		}
+		snprintf(tex, sizeof(tex), " tex=%u kpx=%.0f tex_ms=%.1f tex_max=%.1f fmt=%s gebar_ms=%.1f", hitchTexCount, hitchTexPixels / 1000.0,
+			hitchTexNs / 1000000.0, hitchTexMaxNs / 1000000.0, fmts.empty() ? "-" : fmts.c_str(), barrierMs);
+		top += tex;
+	}
 	fprintf(f, "%7.1f %-6s %4s %9s %9.2f %6s  %s\n", LogTime(), "hitch", "-", "-", frameMs, "-", top.c_str());
 	fflush(f);
 }
@@ -2653,8 +2736,14 @@ void OnHostFrame() {
 	// TEMPORARY diagnostics: hitch records
 	if (haveLastHostFrame) {
 		const double frameMs = ElapsedMs(lastHostFrame, now);
+		hitchTexCount = texBuildCount.exchange(0, std::memory_order_relaxed);
+		hitchTexPixels = texBuildPixels.exchange(0, std::memory_order_relaxed);
+		hitchTexNs = texBuildNs.exchange(0, std::memory_order_relaxed);
+		hitchTexMaxNs = texBuildMaxNs.exchange(0, std::memory_order_relaxed);
+		hitchTexFormats = texBuildFormats.exchange(0, std::memory_order_relaxed);
+		const double barrierMs = GeWorker::TakeFrameBarrierMs();
 		if (frameMs > HITCH_MS && frameMs > 2.0 * lastIntervalHostFrameMs)
-			WriteHitch(frameMs);
+			WriteHitch(frameMs, barrierMs);
 	}
 	lastHostFrame = now;
 	haveLastHostFrame = true;

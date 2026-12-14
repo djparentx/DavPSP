@@ -342,6 +342,92 @@ void VulkanQueueRunner::ApplyDepthStoreDiscard(std::vector<VKRStep *> &steps) {
 	}
 }
 
+
+// TEMPORARY diagnostics (gpupass depth columns, render thread). Per render step: draws that compare depth, write it, or
+// use stencil, and a clear before the first draw. For the depth/stencil a step stores: read later or not. Read = the
+// next render step on the same framebuffer loads it (KEEP) and compares depth or stencil before clearing depth, or a
+// copy, blit or readback takes depth/stencil from that framebuffer.
+static void DiagStepDepth(const VKRStep &step, const std::string &desc) {
+	static std::unordered_map<const VKRFramebuffer *, std::string> stored;
+	const VkImageAspectFlags dsAspects = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+	auto resolve = [&](const VKRFramebuffer *fb, bool read) {
+		auto it = stored.find(fb);
+		if (it == stored.end())
+			return;
+		if (perf::g_gpuDepthReadCallback)
+			perf::g_gpuDepthReadCallback(it->second.c_str(), read);
+		stored.erase(it);
+	};
+	switch (step.stepType) {
+	case VKRStepType::RENDER:
+	{
+		const VKRFramebuffer *fb = step.render.framebuffer;
+		if (!fb)
+			return;
+		perf::GpuStepDepth d;
+		const VKRGraphicsPipeline *pipe = nullptr;
+		bool sawDraw = false, decided = false, reads = false;
+		for (size_t i = 0; i < step.commands.size(); i++) {
+			const VkRenderData &c = step.commands[i];
+			switch (c.cmd) {
+			case VKRRenderCommand::BIND_GRAPHICS_PIPELINE:
+				pipe = c.graphics_pipeline.pipeline;
+				break;
+			case VKRRenderCommand::CLEAR:
+				if (!sawDraw)
+					d.firstClear = (d.firstClear < 0 ? 0 : d.firstClear) | c.clear.clearMask;
+				if (!decided && (c.clear.clearMask & VK_IMAGE_ASPECT_DEPTH_BIT))
+					decided = true;
+				break;
+			case VKRRenderCommand::DRAW:
+			case VKRRenderCommand::DRAW_INDEXED:
+			{
+				sawDraw = true;
+				d.draws++;
+				bool test = false, write = false, sten = false;
+				if (pipe && pipe->desc) {
+					const VkPipelineDepthStencilStateCreateInfo &dss = pipe->desc->dss;
+					test = dss.depthTestEnable && dss.depthCompareOp != VK_COMPARE_OP_ALWAYS;
+					write = dss.depthTestEnable && dss.depthWriteEnable;
+					sten = dss.stencilTestEnable != VK_FALSE;
+				}
+				d.depthTest += test;
+				d.depthWrite += write;
+				d.stencil += sten;
+				if (!decided && (test || sten)) {
+					decided = true;
+					reads = true;
+				}
+				break;
+			}
+			default:
+				break;
+			}
+		}
+		const bool keeps = step.render.depthLoad == VKRRenderPassLoadAction::KEEP || step.render.stencilLoad == VKRRenderPassLoadAction::KEEP;
+		resolve(fb, keeps && reads);
+		if (step.render.depthStore == VKRRenderPassStoreAction::STORE || step.render.stencilStore == VKRRenderPassStoreAction::STORE)
+			stored[fb] = desc;
+		if (perf::g_gpuStepDepthCallback)
+			perf::g_gpuStepDepthCallback(desc.c_str(), d);
+		break;
+	}
+	case VKRStepType::COPY:
+		if (step.copy.aspectMask & dsAspects)
+			resolve(step.copy.src, true);
+		break;
+	case VKRStepType::BLIT:
+		if (step.blit.aspectMask & dsAspects)
+			resolve(step.blit.src, true);
+		break;
+	case VKRStepType::READBACK:
+		if (step.readback.aspectMask & dsAspects)
+			resolve(step.readback.src, true);
+		break;
+	default:
+		break;
+	}
+}
 void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, FrameData &frameData, FrameDataShared &frameDataShared, bool keepSteps) {
 	QueueProfileContext *profile = frameData.profile.enabled ? &frameData.profile : nullptr;
 
@@ -364,6 +450,13 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 				labelInfo.pLabelName = step.tag;
 			}
 			vkCmdBeginDebugUtilsLabelEXT(cmd, &labelInfo);
+		}
+
+		// TEMPORARY diagnostics (gpupass depth columns): before the step runs, the same description the timestamp gets.
+		std::string stepDesc;
+		if (profile && profile->timestampsEnabled && perf::g_gpuStepDepthCallback) {
+			stepDesc = StepToString(vulkan_, step);
+			DiagStepDepth(step, stepDesc);
 		}
 
 		switch (step.stepType) {
@@ -434,7 +527,7 @@ void VulkanQueueRunner::RunSteps(std::vector<VKRStep *> &steps, int curFrame, Fr
 
 		if (profile && profile->timestampsEnabled && profile->timestampDescriptions.size() + 1 < MAX_TIMESTAMP_QUERIES) {
 			vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, profile->queryPool, (uint32_t)profile->timestampDescriptions.size());
-			profile->timestampDescriptions.push_back(StepToString(vulkan_, step));
+			profile->timestampDescriptions.push_back(stepDesc.empty() ? StepToString(vulkan_, step) : stepDesc);
 		}
 
 		if (emitLabels) {

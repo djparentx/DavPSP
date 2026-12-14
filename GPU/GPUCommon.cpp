@@ -83,6 +83,14 @@ static unsigned int g_posts;
 static unsigned int g_queued;
 static int g_stallAsync;
 static uint64_t g_barrierCount;  // emulation thread
+static double g_frameBarrierMs;  // emulation thread, TEMPORARY diagnostics (hitch columns)
+// DAVPSP_GESPIN=<us> (read once in Configure, default 0): when the GE thread runs out of jobs it polls for a new one this
+// long before it sleeps. Jobs pushed meanwhile need no wake-up: PushLocked only signals a sleeping worker.
+static int g_spinUs;
+static bool g_workerSleeping;  // g_lock
+static std::atomic<uint32_t> g_jobsPending{ 0 };
+static unsigned int g_wakes, g_spinHits;  // g_statLock, TEMPORARY diagnostics
+static double g_spinMs;                    // g_statLock, TEMPORARY diagnostics
 static unsigned int g_stallCalls, g_stallBusy, g_stallPending;
 static unsigned int g_segCalls, g_segWrap, g_segHashed, g_segRewrite;
 static unsigned long long g_segBytes;
@@ -99,9 +107,11 @@ void Configure(bool vulkan) {
 	// DAVPSP_STALLINL=0: every continuation after sceGeListUpdateStallAddr goes to the GE thread.
 	const char *inl = getenv("DAVPSP_STALLINL");
 	g_stallInlineMax = (inl && atoi(inl) == 0) ? 0 : 512;
+	const char *spin = getenv("DAVPSP_GESPIN");
+	g_spinUs = spin ? std::max(0, std::min(atoi(spin), 1000)) : 0;
 	const char *stall = getenv("DAVPSP_STALLASYNC");
 	g_stallAsync = stall ? atoi(stall) : 0;
-	if (g_stallAsync < 0 || g_stallAsync > 4)
+	if (g_stallAsync < 0 || g_stallAsync > 5)
 		g_stallAsync = 0;
 }
 
@@ -111,6 +121,12 @@ int StallAsyncMode() {
 
 uint64_t BarrierCount() {
 	return g_barrierCount;
+}
+
+double TakeFrameBarrierMs() {
+	const double ms = g_frameBarrierMs;
+	g_frameBarrierMs = 0.0;
+	return ms;
 }
 
 bool HasDeferred() {
@@ -147,6 +163,20 @@ void TakeStall4Stats(unsigned int out[S4W_COUNT]) {
 		out[i] = g_stall4Waits[i];
 		g_stall4Waits[i] = 0;
 	}
+}
+
+static unsigned int g_stall5Deferred;  // g_statLock
+
+void OnStall5Deferred() {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_stall5Deferred++;
+}
+
+unsigned int TakeStall5Deferred() {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	const unsigned int n = g_stall5Deferred;
+	g_stall5Deferred = 0;
+	return n;
 }
 
 void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
@@ -218,17 +248,46 @@ bool Enabled() {
 	return g_enabled;
 }
 
+
+static inline void CpuRelax() {
+#if defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
+
 static void WorkerMain() {
 	SetCurrentThreadName("GeThread");
 	t_onWorker = true;
 	perf::OnGeThreadStart();
 	std::unique_lock<std::mutex> lk(g_lock);
 	while (true) {
+		if (g_jobs.empty() && !g_quit && g_spinUs > 0) {
+			lk.unlock();
+			const double spinStart = time_now_d();
+			const double until = spinStart + g_spinUs * 0.000001;
+			bool hit = false;
+			int n = 0;
+			while (!(hit = g_jobsPending.load(std::memory_order_acquire) != 0)) {
+				CpuRelax();
+				if ((++n & 63) == 0 && time_now_d() >= until)
+					break;
+			}
+			{
+				std::lock_guard<std::mutex> guard(g_statLock);
+				g_spinMs += (time_now_d() - spinStart) * 1000.0;
+				if (hit)
+					g_spinHits++;
+			}
+			lk.lock();
+		}
+		g_workerSleeping = true;
 		g_workCv.wait(lk, [] { return !g_jobs.empty() || g_quit; });
+		g_workerSleeping = false;
 		if (g_jobs.empty())
 			break;
 		std::function<void()> job = std::move(g_jobs.front());
 		g_jobs.pop_front();
+		g_jobsPending.fetch_sub(1, std::memory_order_release);
 		lk.unlock();
 		const double start = time_now_d();
 		job();
@@ -255,8 +314,13 @@ static void PushLocked(std::function<void()> &&job) {
 		g_running = true;
 	}
 	g_jobs.push_back(std::move(job));
+	g_jobsPending.fetch_add(1, std::memory_order_release);
 	g_busy.store(true, std::memory_order_release);
-	g_workCv.notify_one();
+	if (g_workerSleeping) {
+		g_workCv.notify_one();
+		std::lock_guard<std::mutex> guard(g_statLock);  // TEMPORARY diagnostics
+		g_wakes++;
+	}
 }
 
 void Post(void (*fn)(void *ctx, uint64_t ticks), void *ctx, uint64_t ticks) {
@@ -321,6 +385,7 @@ void Barrier(const char *who) {
 		const double start = time_now_d();
 		WaitIdle();
 		waitMs = (time_now_d() - start) * 1000.0;
+		g_frameBarrierMs += waitMs;
 	}
 	DrainDeferred();
 	std::lock_guard<std::mutex> guard(g_statLock);
@@ -368,6 +433,19 @@ void TakeWorkStats(unsigned int *posts, unsigned int *queued, double *workMs) {
 	g_posts = 0;
 	g_queued = 0;
 	g_workMs = 0.0;
+}
+
+void TakeSpinStats(unsigned int *wakes, unsigned int *spinHits, double *spinMs) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	*wakes = g_wakes;
+	*spinHits = g_spinHits;
+	*spinMs = g_spinMs;
+	g_wakes = g_spinHits = 0;
+	g_spinMs = 0.0;
+}
+
+int SpinUs() {
+	return g_spinUs;
 }
 
 }  // namespace GeWorker
@@ -944,13 +1022,22 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		const bool segHash = segBytes != 0 && segBytes <= 65536;
 		const uint64_t segHashValue = segHash ? XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) : 0;
 		GeWorker::OnStallSegment(segWrapped, segBytes, segHash);
-		GeWorker::Queue([this, listid, stall, ticks, segHash, segStart, segBytes, segHashValue]() {
+		const bool deferIfPending = stallMode == 5;
+		GeWorker::Queue([this, listid, stall, ticks, segHash, segStart, segBytes, segHashValue, deferIfPending]() {
 			if (segHash && XXH3_64bits(Memory::GetPointerUnchecked(segStart), segBytes) != segHashValue)
 				GeWorker::OnStallRewrite();  // TEMPORARY diagnostics
 			DisplayList &dl = dls[listid];
 			if (dl.state == PSP_GE_DL_STATE_NONE || dl.state == PSP_GE_DL_STATE_COMPLETED)
 				return;
 			dl.stall = stall;
+			// DAVPSP_STALLASYNC=5: a GE interrupt or sync this thread raised is still waiting for the emulation thread. With
+			// the GE thread off it is raised before the list continues (and in mode 0 the barrier delivers it first): so
+			// the continuation waits for it too. Crisis Core hung in modes 1 and 3, where the list went on first.
+			if (deferIfPending && GeWorker::HasDeferred()) {
+				GeWorker::OnStall5Deferred();  // TEMPORARY diagnostics
+				GeWorker::Defer([this]() { ProcessDLQueue(); });
+				return;
+			}
 			ProcessDLQueueImpl(ticks);
 		});
 		const bool pending = GeWorker::HasDeferred();

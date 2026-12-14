@@ -2245,7 +2245,9 @@ void TextureCacheCommon::ApplyTexture(bool doBind) {
 	// Okay, now actually rebuild the texture if needed.
 	if (nextNeedsRebuild_) {
 		_assert_(!entry->texturePtr);
+		const double buildStart = time_now_d();  // TEMPORARY diagnostics (hitch columns)
 		BuildTexture(entry);
+		perf::OnTexBuild((int)entry->format, 1 << (entry->dim & 0xF), 1 << ((entry->dim >> 8) & 0xF), (time_now_d() - buildStart) * 1000.0);
 		ForgetLastTexture();
 	}
 

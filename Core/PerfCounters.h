@@ -151,6 +151,8 @@ void OnGeSyncBegin(bool drawSync, bool wait);
 void OnGeSyncEnd();
 // SetTexture with an indexed (CLUT) texture format: 4 = CLUT4, 5 = CLUT8, 6 = CLUT16, 7 = CLUT32.
 void OnClutTexture(int texFormat);
+// TEMPORARY diagnostics (hitch columns), any thread: a texture built (decoded and uploaded), level 0 size, host ms.
+void OnTexBuild(int texFormat, int w, int h, double ms);
 // Bounding-box culling test in Execute_Prim; passed = drawn.
 void OnBBoxTest(bool passed);
 // Vertices decoded: path 0 = hand-written NEON, 1 = vertex JIT, 2 = C steps; vtype = GE vertex type, size = PSP vertex bytes.
