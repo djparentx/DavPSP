@@ -90,6 +90,9 @@ void TakeStall4Stats(unsigned int out[S4W_COUNT]);
 // Diagnostics, GE thread (DAVPSP_STALLASYNC=5): a continuation deferred to the emulation thread.
 void OnStall5Deferred();
 unsigned int TakeStall5Deferred();
+// Diagnostics (DAVPSP_STALLASYNC 5/6): a list held at a HANDLER_SUSPEND signal until its handler has run.
+void OnSuspendHold();
+unsigned int TakeSuspendHolds();
 // Diagnostics (stallseg): one sceGeListUpdateStallAddr with the GE thread on. wrapped = the new stall address is below
 // the list's previous one, bytes = size of the released segment (0 when wrapped or unknown), hashed = hashed for the
 // rewrite check (DAVPSP_STALLASYNC=1 or 2, segment up to 64 KB).

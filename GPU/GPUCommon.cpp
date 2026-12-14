@@ -183,6 +183,20 @@ unsigned int TakeStall5Deferred() {
 	return n;
 }
 
+static unsigned int g_suspendHolds;  // g_statLock
+
+void OnSuspendHold() {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_suspendHolds++;
+}
+
+unsigned int TakeSuspendHolds() {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	const unsigned int n = g_suspendHolds;
+	g_suspendHolds = 0;
+	return n;
+}
+
 void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
 	std::lock_guard<std::mutex> guard(g_statLock);
 	g_segCalls++;
@@ -1444,6 +1458,15 @@ DLResult GPUCommon::ProcessDLQueueImpl(u64 ticks) {
 		DisplayList &list = dls[listIndex];
 
 		if (list.state == PSP_GE_DL_STATE_PAUSED) {
+			return DLResult::Done;
+		}
+
+		// DAVPSP_STALLASYNC 5/6: a SIGNAL with HANDLER_SUSPEND holds the list until its handler has run; InterruptEnd clears
+		// pendingInterrupt and sceGe's handleResult calls ProcessDLQueue to resume it. Without this, continuations handed
+		// back to the emulation thread ran Crisis Core's list past 8 suspend signals before the first handler ran, and it hung.
+		if (GeWorker::StallAsyncMode() >= 5 && list.pendingInterrupt && list.signal == PSP_GE_SIGNAL_HANDLER_SUSPEND) {
+			GeWorker::OnSuspendHold();  // TEMPORARY diagnostics
+			GeWorker::LogEvent("susp.hold", listIndex, list.pc, 0);  // TEMPORARY diagnostics
 			return DLResult::Done;
 		}
 

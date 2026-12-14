@@ -844,8 +844,10 @@ VkResult VulkanContext::CreateDevice(int physical_device) {
 		nullptr,
 	};
 	allocatorInfo.pDeviceMemoryCallbacks = &vmaMemoryCallbacks;
-	// TEMPORARY diagnostics: DAVPSP_VMABLOCKMB=<MB> sets VMA's block size, small heaps included (ext/vma patched; default:
-	// heap size / 8 = 128 MB here). A new block costs 65-120 ms on this device (GTAVC hitches).
+	// DavPSP: 32 MB VMA blocks, small heaps included (ext/vma patched; VMA's own default is heap size / 8 = 128 MB here).
+	// Allocating a 128 MB block took up to 146 ms on this device (GTAVC 2x hitches); 32 MB blocks were never added there.
+	allocatorInfo.preferredLargeHeapBlockSize = (VkDeviceSize)32 * 1024 * 1024;
+	// TEMPORARY diagnostics: DAVPSP_VMABLOCKMB=<MB> overrides the block size.
 	if (const char *blockMb = getenv("DAVPSP_VMABLOCKMB")) {
 		const int mb = atoi(blockMb);
 		if (mb >= 1 && mb <= 1024)
