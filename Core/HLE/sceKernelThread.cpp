@@ -37,6 +37,7 @@
 #include "Core/MIPS/MIPSDebugInterface.h"
 #include "Core/Core.h"
 #include "Core/CoreTiming.h"
+#include "GPU/GeWorker.h"
 #include "Core/MemMapHelpers.h"
 #include "Core/MIPS/JitCommon/JitCommon.h"
 #include "Core/Reporting.h"
@@ -1028,7 +1029,19 @@ void __KernelIdle()
 	// Don't skip 0xDEADBEEF here, this is called directly bypassing CallSyscall().
 	// That means the hle flag would stick around until the next call.
 
+	// DavPSP GE thread: DAVPSP_IDLEDRAIN runs pending GE work first, so its interrupts are scheduled before time is skipped.
+	const bool geOutstanding = GeWorker::IsBusy() || GeWorker::HasDeferred();
+	int drains = 0;
+	if (geOutstanding && GeWorker::IdleDrain()) {
+		while ((GeWorker::IsBusy() || GeWorker::HasDeferred()) && drains < 64) {
+			GeWorker::Barrier("idle");
+			GeWorker::DrainDeferred(true);
+			drains++;
+		}
+	}
+	const int downcountBefore = currentMIPS->downcount;  // TEMPORARY diagnostics
 	CoreTiming::Idle();
+	GeWorker::OnIdle(geOutstanding, (double)cyclesToUs((s64)downcountBefore - currentMIPS->downcount), drains);  // TEMPORARY diagnostics
 	// We Advance within __KernelReSchedule(), so anything that has now happened after idle
 	// will be triggered properly upon reschedule.
 	__KernelReSchedule("idle");

@@ -59,6 +59,9 @@ struct GeInterruptData {
 };
 
 static ThreadSafeList<GeInterruptData> ge_pending_cb;
+// TEMPORARY diagnostics (ivlat): per pending interrupt (listid << 32 | pc), ticks the GE reached the signal and the
+// interrupt was queued on the emulation thread.
+static std::map<u64, std::pair<u64, u64>> g_intrTicks;
 static int geSyncEvent;
 static int geInterruptEvent;
 static int geCycleEvent;
@@ -76,6 +79,14 @@ public:
 
 		GeInterruptData intrdata = ge_pending_cb.front();
 		GeWorker::LogEvent("intr.run", intrdata.listid, intrdata.pc, intrdata.cmd);  // TEMPORARY diagnostics
+		{  // TEMPORARY diagnostics
+			auto it = g_intrTicks.find((u64)intrdata.listid << 32 | (u64)intrdata.pc);
+			if (it != g_intrTicks.end()) {
+				const u64 now = CoreTiming::GetTicks();
+				GeWorker::OnIntrLatency((double)cyclesToUs((s64)(it->second.second - it->second.first)), (double)cyclesToUs((s64)(now - it->second.first)));
+				g_intrTicks.erase(it);
+			}
+		}
 		DisplayList* dl = gpu->getList(intrdata.listid);
 
 		if (dl == NULL) {
@@ -224,6 +235,7 @@ void __GeInit() {
 	memset(&ge_used_callbacks, 0, sizeof(ge_used_callbacks));
 	memset(&ge_callback_data, 0, sizeof(ge_callback_data));
 	ge_pending_cb.clear();
+	g_intrTicks.clear();  // TEMPORARY diagnostics
 	__RegisterIntrHandler(PSP_GE_INTR, new GeIntrHandler());
 
 	geSyncEvent = CoreTiming::RegisterEvent("GeSyncEvent", &__GeExecuteSync);
@@ -312,6 +324,7 @@ bool __GeTriggerInterrupt(int listid, u32 pc, u64 atTicks) {
 	ge_pending_cb.push_back(intrdata);
 
 	u64 userdata = (u64)listid << 32 | (u64) pc;
+	g_intrTicks[userdata] = std::make_pair(atTicks, std::max<u64>(atTicks, CoreTiming::GetTicks()));  // TEMPORARY diagnostics
 	CoreTiming::ScheduleEvent(atTicks - CoreTiming::GetTicks(), geInterruptEvent, userdata);
 	return true;
 }

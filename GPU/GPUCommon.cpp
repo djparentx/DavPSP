@@ -197,6 +197,54 @@ unsigned int TakeSuspendHolds() {
 	return n;
 }
 
+bool IdleDrain() {
+	static const bool on = [] { const char *e = getenv("DAVPSP_IDLEDRAIN"); return e && atoi(e) == 1; }();
+	return on && StallAsyncMode() >= 5;
+}
+
+// TEMPORARY diagnostics (idlege, ivlat), emulation thread only.
+static unsigned int g_idles, g_idlesOutstanding, g_idleDrains;
+static double g_idleSkippedUs, g_idleOutstandingSkippedUs;
+static unsigned int g_intrCount;
+static double g_intrRaiseUs, g_intrRunUs, g_intrRunMax;
+
+void OnIdle(bool outstanding, double skippedUs, int drains) {
+	g_idles++;
+	g_idleSkippedUs += skippedUs;
+	g_idleDrains += drains;
+	if (outstanding) {
+		g_idlesOutstanding++;
+		g_idleOutstandingSkippedUs += skippedUs;
+	}
+}
+
+void TakeIdleStats(unsigned int *idles, unsigned int *outstanding, double *skippedUs, double *outstandingSkippedUs, unsigned int *drains) {
+	*idles = g_idles;
+	*outstanding = g_idlesOutstanding;
+	*skippedUs = g_idleSkippedUs;
+	*outstandingSkippedUs = g_idleOutstandingSkippedUs;
+	*drains = g_idleDrains;
+	g_idles = g_idlesOutstanding = g_idleDrains = 0;
+	g_idleSkippedUs = g_idleOutstandingSkippedUs = 0.0;
+}
+
+void OnIntrLatency(double raiseUs, double runUs) {
+	g_intrCount++;
+	g_intrRaiseUs += raiseUs;
+	g_intrRunUs += runUs;
+	if (runUs > g_intrRunMax)
+		g_intrRunMax = runUs;
+}
+
+void TakeIntrLatency(unsigned int *count, double *raiseUsSum, double *runUsSum, double *runUsMax) {
+	*count = g_intrCount;
+	*raiseUsSum = g_intrRaiseUs;
+	*runUsSum = g_intrRunUs;
+	*runUsMax = g_intrRunMax;
+	g_intrCount = 0;
+	g_intrRaiseUs = g_intrRunUs = g_intrRunMax = 0.0;
+}
+
 void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
 	std::lock_guard<std::mutex> guard(g_statLock);
 	g_segCalls++;

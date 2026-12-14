@@ -93,6 +93,17 @@ unsigned int TakeStall5Deferred();
 // Diagnostics (DAVPSP_STALLASYNC 5/6): a list held at a HANDLER_SUSPEND signal until its handler has run.
 void OnSuspendHold();
 unsigned int TakeSuspendHolds();
+// DAVPSP_IDLEDRAIN=1 (DAVPSP_STALLASYNC 5/6 only): before the emulation thread idles to the next CoreTiming event, wait for
+// the GE thread and run what it deferred, so pending GE interrupts are scheduled before time is skipped.
+bool IdleDrain();
+// Diagnostics (idlege), emulation thread: one idle; outstanding = GE work or deferred calls were pending when it began,
+// skippedUs = emulated us the idle skipped, drains = barrier+drain rounds run first (DAVPSP_IDLEDRAIN).
+void OnIdle(bool outstanding, double skippedUs, int drains);
+void TakeIdleStats(unsigned int *idles, unsigned int *outstanding, double *skippedUs, double *outstandingSkippedUs, unsigned int *drains);
+// Diagnostics (ivlat), emulation thread: one GE interrupt. raiseUs = emulated us from the GE reaching the signal to the
+// interrupt being queued on the emulation thread, runUs = to its handler running.
+void OnIntrLatency(double raiseUs, double runUs);
+void TakeIntrLatency(unsigned int *count, double *raiseUsSum, double *runUsSum, double *runUsMax);
 // Diagnostics (stallseg): one sceGeListUpdateStallAddr with the GE thread on. wrapped = the new stall address is below
 // the list's previous one, bytes = size of the released segment (0 when wrapped or unknown), hashed = hashed for the
 // rewrite check (DAVPSP_STALLASYNC=1 or 2, segment up to 64 KB).
