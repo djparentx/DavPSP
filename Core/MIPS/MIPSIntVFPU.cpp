@@ -1290,7 +1290,30 @@ namespace MIPSInt
 		EatPrefixes();
 	}
 	
+	// DavPSP: DAVPSP_VFPUFAST=1 (TEMPORARY switch, default off): vsrt1-4 on a quad with no S/T/D prefix set compute
+	// directly. Same result as the general path: T is S swizzled (yxwz or wzyx), no invalid swizzle on a quad, nothing
+	// to saturate or mask, and the prefixes are already the defaults EatPrefixes sets. No JIT compiles vsrt; Dante's
+	// Inferno runs them in its hot loop.
+	static const bool g_vfpuFast = [] { const char *e = getenv("DAVPSP_VFPUFAST"); return e && atoi(e) != 0; }();
+
+	static inline bool VsrtFast(MIPSOpcode op, const int swz[4], const bool useMax[4]) {
+		if (!g_vfpuFast || GetVecSize(op) != V_Quad || currentMIPS->vfpuCtrl[VFPU_CTRL_SPREFIX] != 0xe4 ||
+			currentMIPS->vfpuCtrl[VFPU_CTRL_TPREFIX] != 0xe4 || currentMIPS->vfpuCtrl[VFPU_CTRL_DPREFIX] != 0)
+			return false;
+		float s[4], d[4];
+		ReadVector(s, V_Quad, _VS);
+		for (int i = 0; i < 4; i++)
+			d[i] = useMax[i] ? std::max(s[i], s[swz[i]]) : std::min(s[i], s[swz[i]]);
+		WriteVector(d, V_Quad, _VD);
+		PC += 4;
+		return true;
+	}
+
 	void Int_Vsrt1(MIPSOpcode op) {
+		static const int swz[4] = { 1, 0, 3, 2 };
+		static const bool useMax[4] = { false, true, false, true };
+		if (VsrtFast(op, swz, useMax))
+			return;
 		float s[4], t[4], d[4];
 		int vd = _VD;
 		int vs = _VS;
@@ -1317,6 +1340,10 @@ namespace MIPSInt
 	}
 
 	void Int_Vsrt2(MIPSOpcode op) {
+		static const int swz[4] = { 3, 2, 1, 0 };
+		static const bool useMax[4] = { false, false, true, true };
+		if (VsrtFast(op, swz, useMax))
+			return;
 		float s[4], t[4], d[4];
 		int vd = _VD;
 		int vs = _VS;
@@ -1343,6 +1370,10 @@ namespace MIPSInt
 	}
 
 	void Int_Vsrt3(MIPSOpcode op) {
+		static const int swz[4] = { 1, 0, 3, 2 };
+		static const bool useMax[4] = { true, false, true, false };
+		if (VsrtFast(op, swz, useMax))
+			return;
 		float s[4], t[4], d[4];
 		int vd = _VD;
 		int vs = _VS;
@@ -1369,6 +1400,10 @@ namespace MIPSInt
 	}
 
 	void Int_Vsrt4(MIPSOpcode op) {
+		static const int swz[4] = { 3, 2, 1, 0 };
+		static const bool useMax[4] = { true, true, false, false };
+		if (VsrtFast(op, swz, useMax))
+			return;
 		float s[4], t[4], d[4];
 		int vd = _VD;
 		int vs = _VS;

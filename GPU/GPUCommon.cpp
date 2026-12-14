@@ -10,9 +10,6 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <sys/mman.h>
-#include <time.h>
-#include <unistd.h>
 
 #include "Common/Profiler/Profiler.h"
 
@@ -29,8 +26,6 @@
 #include "GPU/GPUCommon.h"
 #include "GPU/GPUState.h"
 #include "GPU/GeWorker.h"
-#include "GPU/Common/VertexDecoderCommon.h"
-#include "GPU/Common/TextureDecoder.h"
 #include "Core/Config.h"
 #include "Core/PerfCounters.h"
 #include "Core/Core.h"
@@ -87,6 +82,7 @@ static std::map<const char *, BarrierTally> g_barrierStats;
 static unsigned int g_posts;
 static unsigned int g_queued;
 static int g_stallAsync;
+static uint64_t g_barrierCount;  // emulation thread
 static unsigned int g_stallCalls, g_stallBusy, g_stallPending;
 static unsigned int g_segCalls, g_segWrap, g_segHashed, g_segRewrite;
 static unsigned long long g_segBytes;
@@ -97,19 +93,6 @@ static unsigned long long g_routeInlineBytes, g_routeWorkerBytes;
 static uint32_t g_stallInlineMax = 512;
 static double g_workMs;
 
-// ---- DAVPSP_OVERLAP ----
-static bool g_overlap;
-static uint32_t g_ovlBits[OVERLAP_WORDS];          // pages protected this window (bits stay set until the next arm)
-static std::atomic<bool> g_ovlArmed{ false };
-static std::atomic<bool> g_ovlNeedReset{ false };  // emulation thread runs g_ovlReset at the next barrier
-static void (*g_ovlReset)(void *ctx);
-static void *g_ovlResetCtx;
-static OverlapStats g_ovlStats;                    // g_statLock, except the fault counters below
-static std::atomic<unsigned int> g_ovlWaits{ 0 }, g_ovlWorkerWrites{ 0 };
-static std::atomic<int64_t> g_ovlWaitUs{ 0 };
-static constexpr int OVL_RAM_PAGES = 0x02000000 >> 12;
-static void OvlEndWindow(bool busyAtBarrier, double releaseStart);
-
 void Configure(bool vulkan) {
 	const char *env = getenv("DAVPSP_GE_THREAD");
 	g_enabled = vulkan && env && strcmp(env, "1") == 0;
@@ -118,14 +101,16 @@ void Configure(bool vulkan) {
 	g_stallInlineMax = (inl && atoi(inl) == 0) ? 0 : 512;
 	const char *stall = getenv("DAVPSP_STALLASYNC");
 	g_stallAsync = stall ? atoi(stall) : 0;
-	if (g_stallAsync < 0 || g_stallAsync > 3)
+	if (g_stallAsync < 0 || g_stallAsync > 4)
 		g_stallAsync = 0;
-	const char *ovl = getenv("DAVPSP_OVERLAP");
-	g_overlap = g_enabled && g_stallAsync == 0 && ovl && atoi(ovl) != 0 && sysconf(_SC_PAGESIZE) == 4096;
 }
 
 int StallAsyncMode() {
 	return g_enabled ? g_stallAsync : 0;
+}
+
+uint64_t BarrierCount() {
+	return g_barrierCount;
 }
 
 bool HasDeferred() {
@@ -147,6 +132,21 @@ void TakeStallStats(unsigned int *calls, unsigned int *busy, unsigned int *pendi
 	*busy = g_stallBusy;
 	*pending = g_stallPending;
 	g_stallCalls = g_stallBusy = g_stallPending = 0;
+}
+
+static unsigned int g_stall4Waits[S4W_COUNT];  // g_statLock
+
+void OnStall4Wait(int reason) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	g_stall4Waits[reason]++;
+}
+
+void TakeStall4Stats(unsigned int out[S4W_COUNT]) {
+	std::lock_guard<std::mutex> guard(g_statLock);
+	for (int i = 0; i < S4W_COUNT; i++) {
+		out[i] = g_stall4Waits[i];
+		g_stall4Waits[i] = 0;
+	}
 }
 
 void OnStallSegment(bool wrapped, uint32_t bytes, bool hashed) {
@@ -314,15 +314,14 @@ void DrainDeferred() {
 void Barrier(const char *who) {
 	if (!g_enabled || t_onWorker)
 		return;
+	g_barrierCount++;
 	const bool busy = g_busy.load(std::memory_order_acquire);
 	double waitMs = 0.0;
-	const double start = time_now_d();
 	if (busy) {
+		const double start = time_now_d();
 		WaitIdle();
 		waitMs = (time_now_d() - start) * 1000.0;
 	}
-	if (g_overlap && (g_ovlArmed.load(std::memory_order_acquire) || g_ovlNeedReset.load(std::memory_order_acquire)))
-		OvlEndWindow(busy, start);
 	DrainDeferred();
 	std::lock_guard<std::mutex> guard(g_statLock);
 	BarrierTally &tally = g_barrierStats[who];
@@ -330,142 +329,6 @@ void Barrier(const char *who) {
 	if (busy)
 		tally.busy++;
 	tally.waitMs += waitMs;
-}
-
-bool OverlapEnabled() {
-	return g_overlap;
-}
-
-int OverlapPageIndex(uint32_t addr) {
-	addr &= 0x3FFFFFFF;
-	if (addr >= 0x08000000 && addr < 0x0A000000)
-		return (int)((addr - 0x08000000) >> 12);
-	if (addr >= 0x04000000 && addr < 0x04800000)
-		return OVL_RAM_PAGES + (int)((addr & 0x001FFFFF) >> 12);
-	return -1;
-}
-
-static double OvlNow() {
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return (double)ts.tv_sec + ts.tv_nsec * 1e-9;
-}
-
-// Pages [first, first + count) in the cached and uncached views. A run never crosses RAM/VRAM.
-static void OvlProtectRun(int first, int count, bool protect) {
-	const int prot = protect ? PROT_READ : (PROT_READ | PROT_WRITE);
-	const size_t len = (size_t)count << 12;
-	uintptr_t off;
-	if (first < OVL_RAM_PAGES)
-		off = 0x08000000 + ((uintptr_t)first << 12);
-	else
-		off = 0x04000000 + ((uintptr_t)(first - OVL_RAM_PAGES) << 12);
-	mprotect(Memory::base + off, len, prot);
-	mprotect(Memory::base + 0x40000000 + off, len, prot);
-}
-
-static int OvlProtectAll(bool protect) {
-	int runs = 0, runStart = -1;
-	for (int i = 0; i <= OVERLAP_PAGES; i++) {
-		const bool set = i < OVERLAP_PAGES && (__atomic_load_n(&g_ovlBits[i >> 5], __ATOMIC_RELAXED) & (1u << (i & 31))) != 0;
-		if (runStart >= 0 && (!set || i == OVL_RAM_PAGES)) {
-			OvlProtectRun(runStart, i - runStart, protect);
-			runs++;
-			runStart = -1;
-		}
-		if (set && runStart < 0)
-			runStart = i;
-	}
-	return runs;
-}
-
-// Unprotects everything once (whoever clears g_ovlArmed). Any thread.
-static bool OvlRelease() {
-	bool expected = true;
-	if (!g_ovlArmed.compare_exchange_strong(expected, false, std::memory_order_acq_rel))
-		return false;
-	OvlProtectAll(false);
-	g_ovlNeedReset.store(true, std::memory_order_release);
-	return true;
-}
-
-int OverlapArm(const uint32_t *pageBits, void (*reset)(void *ctx), void *ctx) {
-	const double start = OvlNow();
-	int pages = 0;
-	for (int w = 0; w < OVERLAP_WORDS; w++) {
-		__atomic_store_n(&g_ovlBits[w], pageBits[w], __ATOMIC_RELAXED);
-		pages += __builtin_popcount(pageBits[w]);
-	}
-	g_ovlReset = reset;
-	g_ovlResetCtx = ctx;
-	g_ovlArmed.store(true, std::memory_order_release);
-	const int runs = OvlProtectAll(true);
-	std::lock_guard<std::mutex> guard(g_statLock);
-	g_ovlStats.armMs += (OvlNow() - start) * 1000.0;
-	g_ovlStats.runs += runs;
-	return runs;
-}
-
-bool OverlapFault(uintptr_t hostAddress) {
-	if (!g_overlap || !Memory::base)
-		return false;
-	const uintptr_t b = (uintptr_t)Memory::base;
-	if (hostAddress < b || hostAddress - b >= 0x100000000ULL)
-		return false;
-	const int idx = OverlapPageIndex((uint32_t)(hostAddress - b));
-	if (idx < 0 || !(__atomic_load_n(&g_ovlBits[idx >> 5], __ATOMIC_ACQUIRE) & (1u << (idx & 31))))
-		return false;
-	if (t_onWorker || !g_ovlArmed.load(std::memory_order_acquire)) {
-		// The GE thread writing (its own output), or a release in progress: just this page.
-		if (t_onWorker)
-			g_ovlWorkerWrites.fetch_add(1, std::memory_order_relaxed);
-		OvlProtectRun(idx, 1, false);
-		return true;
-	}
-	// A CPU write into memory the GE may still read: wait for the GE thread to finish everything queued.
-	const double start = OvlNow();
-	while (g_busy.load(std::memory_order_acquire)) {
-		struct timespec ts{ 0, 50000 };
-		nanosleep(&ts, nullptr);
-	}
-	if (!OvlRelease())
-		OvlProtectRun(idx, 1, false);
-	g_ovlWaits.fetch_add(1, std::memory_order_relaxed);
-	g_ovlWaitUs.fetch_add((int64_t)((OvlNow() - start) * 1e6), std::memory_order_relaxed);
-	return true;
-}
-
-void OnOverlapSync(int reason, double scanMs, int pages) {
-	std::lock_guard<std::mutex> guard(g_statLock);
-	g_ovlStats.syncs++;
-	if (reason >= 0 && reason < OVA_COUNT)
-		g_ovlStats.reasons[reason]++;
-	g_ovlStats.scanMs += scanMs;
-	if (reason == OVA_ARMED)
-		g_ovlStats.pages += pages;
-}
-
-void TakeOverlapStats(OverlapStats *out) {
-	std::lock_guard<std::mutex> guard(g_statLock);
-	*out = g_ovlStats;
-	out->waits = g_ovlWaits.exchange(0);
-	out->workerWrites = g_ovlWorkerWrites.exchange(0);
-	out->waitMs = g_ovlWaitUs.exchange(0) / 1000.0;
-	g_ovlStats = OverlapStats{};
-}
-
-// Emulation thread, the worker idle: the overlap window ends (protection off, completed lists freed).
-static void OvlEndWindow(bool busyAtBarrier, double releaseStart) {
-	const bool released = OvlRelease();
-	if (g_ovlNeedReset.exchange(false, std::memory_order_acq_rel) && g_ovlReset)
-		g_ovlReset(g_ovlResetCtx);
-	if (released) {
-		std::lock_guard<std::mutex> guard(g_statLock);
-		g_ovlStats.releases++;
-		if (busyAtBarrier)
-			g_ovlStats.releasesBusy++;
-		g_ovlStats.releaseMs += (OvlNow() - releaseStart) * 1000.0;
-	}
 }
 
 void Stop() {
@@ -973,6 +836,64 @@ u32 GPUCommon::DequeueList(int listid) {
 	return 0;
 }
 
+// DAVPSP_STALLASYNC=4. A stall update skips the barrier only when the GE thread, running it later, cannot do anything
+// the emulation thread has to see first: the released commands cannot end, branch or interrupt the list, and the list
+// is waiting at the old stall address. Checked against the list state when the GE thread is idle. While it is busy,
+// only if all that was queued since the last barrier is earlier updates of this list that passed this check: each one
+// continues the list in a straight line to its new stall, so the list is then waiting at this update's old stall.
+// Crisis Core hung with modes 1 and 3: a list run queued behind a FINISH/SIGNAL went on while its interrupt was still
+// deferred to the emulation thread.
+bool GPUCommon::StallAsyncSafe(int listid, u32 segStart, u32 segBytes, bool segKnown) {
+	if (!segKnown || segBytes == 0 || segBytes > 65536) {
+		GeWorker::OnStall4Wait(GeWorker::S4W_SEGMENT);
+		return false;
+	}
+	const u32 *cmds = (const u32 *)Memory::GetPointerUnchecked(segStart);
+	for (u32 i = 0; i < segBytes / 4; i++) {
+		switch (cmds[i] >> 24) {
+		case GE_CMD_SIGNAL:
+		case GE_CMD_FINISH:
+		case GE_CMD_END:
+		case GE_CMD_CALL:
+		case GE_CMD_JUMP:
+		case GE_CMD_BJUMP:
+		case GE_CMD_RET:
+		case GE_CMD_TRANSFERSTART:
+			GeWorker::OnStall4Wait(GeWorker::S4W_COMMAND);
+			return false;
+		default:
+			break;
+		}
+	}
+	if (GeWorker::IsBusy()) {
+		if (GeWorker::BarrierCount() != stallAsyncBarrier_) {
+			GeWorker::OnStall4Wait(GeWorker::S4W_POSTED);
+			return false;
+		}
+		if (stallAsyncList_ != listid) {
+			GeWorker::OnStall4Wait(GeWorker::S4W_OTHERLIST);
+			return false;
+		}
+		return true;
+	}
+	// The GE thread is idle: the list state is final until the next post.
+	bool pending = GeWorker::HasDeferred();
+	for (int i = 0; i < DisplayListMaxCount; i++)
+		pending = pending || dls[i].pendingInterrupt;
+	if (pending) {
+		GeWorker::OnStall4Wait(GeWorker::S4W_INTERRUPT);
+		return false;
+	}
+	const DisplayList &dl = dls[listid];
+	if ((dl.state != PSP_GE_DL_STATE_RUNNING && dl.state != PSP_GE_DL_STATE_QUEUED) || dl.pc != segStart || dl.stall != segStart) {
+		GeWorker::OnStall4Wait(GeWorker::S4W_LIST);
+		return false;
+	}
+	stallAsyncBarrier_ = GeWorker::BarrierCount();
+	stallAsyncList_ = listid;
+	return true;
+}
+
 u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 	perf::OnOvlDisarm();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE)
 	// DavPSP GE thread, DAVPSP_STALLASYNC=1 or 2 only: no barrier. The new stall address is set on the GE thread, which
@@ -1000,12 +921,14 @@ u32 GPUCommon::UpdateStall(int listid, u32 newstall, bool *runList) {
 		g_stallSegLast[listid] = newStall;
 	}
 
-	const int stallMode = GeWorker::StallAsyncMode();
+	int stallMode = GeWorker::StallAsyncMode();
+	if (stallMode == 4 && (listid < 0 || listid >= DisplayListMaxCount || !StallAsyncSafe(listid, segStart, segBytes, segKnown)))
+		stallMode = 0;
 	if (stallMode != 0 && !GeWorker::OnWorker() && !resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
 		*runList = false;
 		if (listid < 0 || listid >= DisplayListMaxCount)
 			return SCE_KERNEL_ERROR_INVALID_ID;
-		if (stallMode == 3) {
+		if (stallMode >= 3) {
 			// The waiting path's answers for a list the GE thread has already finished (read without a barrier: a stale
 			// RUNNING only queues one more update, which the GE thread drops).
 			const DisplayListState state = dls[listid].state;
@@ -1298,326 +1221,6 @@ static void RunDLQueueOnGeThread(void *ctx, uint64_t ticks) {
 	((GPUCommon *)ctx)->ProcessDLQueueImpl(ticks);
 }
 
-// This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
-// DavPSP: with the GE thread on, the work is posted to it (see GPU/GeWorker.h), except while debugging or recording.
-// ---- DAVPSP_OVERLAP: what the GE thread was given at the last post, and the scan of it ----
-// The GE registers the scan needs (the rest cannot make the GE read memory).
-struct OvlRegs {
-	u32 base, vertType, vaddr, iaddr, offsetAddr;
-	u32 texaddr[8], texbufw[8], texsize[8];
-	u32 texmode, texformat, texEnable, clutaddr, clutaddrupper;
-	u32 stack[32][2];  // pc, offsetAddr
-	int stackptr;
-	bool operator==(const OvlRegs &o) const { return memcmp(this, &o, sizeof(OvlRegs)) == 0; }
-};
-struct OvlList {
-	int id;
-	u32 pc, stall;
-	OvlRegs regs;  // only the stack and offsetAddr are per list; the rest comes from the previous list in the queue
-};
-static std::vector<OvlList> g_ovlLists;  // emulation thread, set at each post (the worker is idle there)
-static OvlRegs g_ovlStartRegs;
-static std::vector<int> g_ovlPendingIds;  // lists the last early DrawSync let run on
-
-void GPUCommon::OverlapCapture() {
-	if (!GeWorker::OverlapEnabled())
-		return;
-	g_ovlLists.clear();
-	OvlRegs &r = g_ovlStartRegs;
-	memset(&r, 0, sizeof(r));
-	r.base = gstate.base;
-	r.vertType = gstate.vertType;
-	r.vaddr = gstate_c.vertexAddr;
-	r.iaddr = gstate_c.indexAddr;
-	r.offsetAddr = gstate_c.offsetAddr;
-	for (int i = 0; i < 8; i++) {
-		r.texaddr[i] = gstate.texaddr[i];
-		r.texbufw[i] = gstate.texbufwidth[i];
-		r.texsize[i] = gstate.texsize[i];
-	}
-	r.texmode = gstate.texmode;
-	r.texformat = gstate.texformat;
-	r.texEnable = gstate.textureMapEnable & 1;
-	r.clutaddr = gstate.clutaddr;
-	r.clutaddrupper = gstate.clutaddrupper;
-	for (int id : dlQueue) {
-		const DisplayList &dl = dls[id];
-		if (dl.state == PSP_GE_DL_STATE_NONE || dl.state == PSP_GE_DL_STATE_COMPLETED)
-			continue;
-		OvlList l{};
-		l.id = id;
-		l.pc = dl.pc;
-		l.stall = dl.stall;
-		l.regs.offsetAddr = dl.offsetAddr;
-		l.regs.stackptr = std::min(dl.stackptr, 32);
-		for (int i = 0; i < l.regs.stackptr; i++) {
-			l.regs.stack[i][0] = dl.stack[i].pc;
-			l.regs.stack[i][1] = dl.stack[i].offsetAddr;
-		}
-		g_ovlLists.push_back(l);
-	}
-}
-
-static int OvlVertexSize(u32 vtype) {
-	static const u8 tcsize[4] = { 0, 2, 4, 8 }, tcalign[4] = { 0, 1, 2, 4 };
-	static const u8 colsize[8] = { 0, 0, 0, 0, 2, 2, 2, 4 }, colalign[8] = { 0, 0, 0, 0, 2, 2, 2, 4 };
-	static const u8 nrmsize[4] = { 0, 3, 6, 12 }, nrmalign[4] = { 0, 1, 2, 4 };
-	static const u8 possize[4] = { 3, 3, 6, 12 }, posalign[4] = { 1, 1, 2, 4 };
-	static const u8 wtsize[4] = { 0, 1, 2, 4 }, wtalign[4] = { 0, 1, 2, 4 };
-	const int tc = vtype & 3, col = (vtype >> 2) & 7, nrm = (vtype >> 5) & 3, pos = (vtype >> 7) & 3;
-	const int wt = (vtype >> 9) & 3, nweights = ((vtype >> 14) & 7) + 1, morph = ((vtype >> 18) & 7) + 1;
-	int size = 0, biggest = 0;
-	auto alignTo = [](int v, int a) { return a > 1 ? (v + a - 1) & ~(a - 1) : v; };
-	if (wt) {
-		size += wtsize[wt] * nweights;
-		biggest = std::max(biggest, (int)wtalign[wt]);
-	}
-	if (tc) {
-		size = alignTo(size, tcalign[tc]) + tcsize[tc];
-		biggest = std::max(biggest, (int)tcalign[tc]);
-	}
-	if (col) {
-		size = alignTo(size, colalign[col]) + colsize[col];
-		biggest = std::max(biggest, (int)colalign[col]);
-	}
-	if (nrm) {
-		size = alignTo(size, nrmalign[nrm]) + nrmsize[nrm];
-		biggest = std::max(biggest, (int)nrmalign[nrm]);
-	}
-	size = alignTo(size, posalign[pos]) + possize[pos];
-	biggest = std::max(biggest, (int)posalign[pos]);
-	return alignTo(size, biggest) * morph;
-}
-
-struct OvlScan {
-	uint32_t bits[GeWorker::OVERLAP_WORDS];
-	int commands = 0;
-	int abort = GeWorker::OVA_ARMED;
-	bool Mark(u32 addr, u32 size) {
-		addr &= 0x3FFFFFFF;
-		if (size == 0)
-			return true;
-		if (size > 0x00400000 || !Memory::IsValidRange(addr, size)) {
-			abort = GeWorker::OVA_BADADDR;
-			return false;
-		}
-		const u32 end = addr + size;
-		for (u32 a = addr & ~0xFFFu; a < end; a += 0x1000) {
-			const int idx = GeWorker::OverlapPageIndex(a);
-			if (idx >= 0)
-				bits[idx >> 5] |= 1u << (idx & 31);
-		}
-		return true;
-	}
-};
-
-static inline u32 OvlRelAddr(const OvlRegs &r, u32 data) {
-	return (r.offsetAddr + (((r.base & 0x000F0000) << 8) | data)) & 0x0FFFFFFF;
-}
-
-// One draw's memory: indices, vertices, and the bound texture levels.
-static bool OvlMarkDraw(OvlScan &s, const OvlRegs &r, int count, bool textured) {
-	if (count <= 0)
-		return true;
-	const int vsize = OvlVertexSize(r.vertType);
-	const u32 idxType = (r.vertType >> 11) & 3;
-	if (idxType != 0) {
-		const int ishift = idxType - 1;
-		if (!s.Mark(r.iaddr, (u32)count << ishift))
-			return false;
-		u16 lo = 0, hi = 0;
-		GetIndexBounds(Memory::GetPointerUnchecked(r.iaddr), count, r.vertType, &lo, &hi);
-		if (!s.Mark(r.vaddr + lo * vsize, (u32)(hi - lo + 1) * vsize))
-			return false;
-	} else if (!s.Mark(r.vaddr, (u32)count * vsize)) {
-		return false;
-	}
-	if (textured && r.texEnable) {
-		const int maxLevel = (r.texmode >> 16) & 7;
-		const u32 bpp = TextureFormatBitsPerPixel((GETextureFormat)(r.texformat & 0xF));
-		for (int l = 0; l <= maxLevel; l++) {
-			const u32 addr = (r.texaddr[l] & 0xFFFFF0) | ((r.texbufw[l] << 8) & 0x0F000000);
-			const u32 w = 1 << (r.texsize[l] & 0xF), h = 1 << ((r.texsize[l] >> 8) & 0xF);
-			const u32 bufw = std::max((u32)(r.texbufw[l] & 0x7FF), w);
-			if (!s.Mark(addr, (bufw * h * bpp + 7) / 8 + 64))
-				return false;
-		}
-	}
-	return true;
-}
-
-static void OvlAdvance(OvlRegs &r, int count) {
-	const u32 idxType = (r.vertType >> 11) & 3;
-	if (idxType != 0)
-		r.iaddr += (u32)count << (idxType - 1);
-	else
-		r.vaddr += (u32)count * OvlVertexSize(r.vertType);
-}
-
-// Scans one list from pc to its stall or end, both sides of every conditional jump. end = the registers when it ends
-// (all paths must agree when another list follows). Returns false on abort (s.abort says why).
-static bool OvlScanList(OvlScan &s, const OvlList &list, const OvlRegs &start, OvlRegs *end, bool needEnd) {
-	struct Path {
-		u32 pc;
-		OvlRegs r;
-		u32 prev;
-	};
-	std::vector<Path> todo;
-	todo.push_back(Path{ list.pc, start, 0 });
-	std::map<u32, OvlRegs> visitedTargets;
-	bool haveEnd = false;
-	while (!todo.empty()) {
-		Path p = todo.back();
-		todo.pop_back();
-		u32 lastPage = 0xFFFFFFFF;
-		while (true) {
-			if (list.stall != 0 && p.pc == list.stall)
-				break;  // the GE stops here until the next sceGeListUpdateStallAddr, which barriers
-			if (++s.commands > 300000) {
-				s.abort = GeWorker::OVA_LIMIT;
-				return false;
-			}
-			if (!Memory::IsValidAddress(p.pc)) {
-				s.abort = GeWorker::OVA_BADADDR;
-				return false;
-			}
-			if ((p.pc >> 12) != lastPage) {
-				lastPage = p.pc >> 12;
-				s.Mark(p.pc & ~0xFFFu, 0x1000);
-			}
-			const u32 op = Memory::ReadUnchecked_U32(p.pc);
-			const u32 cmd = op >> 24, data = op & 0x00FFFFFF;
-			OvlRegs &r = p.r;
-			u32 next = p.pc + 4;
-			bool stop = false;
-			auto branchTo = [&](u32 target, bool &ok) -> bool {
-				// false = already scanned from there with the same registers (skip)
-				auto it = visitedTargets.find(target);
-				if (it != visitedTargets.end()) {
-					if (!(it->second == r)) {
-						s.abort = GeWorker::OVA_DIVERGE;
-						ok = false;
-					}
-					return false;
-				}
-				visitedTargets[target] = r;
-				return true;
-			};
-			bool ok = true;
-			switch (cmd) {
-			case GE_CMD_VADDR: r.vaddr = OvlRelAddr(r, data); break;
-			case GE_CMD_IADDR: r.iaddr = OvlRelAddr(r, data); break;
-			case GE_CMD_BASE: r.base = op; break;
-			case GE_CMD_VERTEXTYPE: r.vertType = data; break;
-			case GE_CMD_OFFSETADDR: r.offsetAddr = op << 8; break;
-			case GE_CMD_ORIGIN: r.offsetAddr = p.pc; break;
-			case GE_CMD_TEXTUREMAPENABLE: r.texEnable = data & 1; break;
-			case GE_CMD_TEXMODE: r.texmode = op; break;
-			case GE_CMD_TEXFORMAT: r.texformat = op; break;
-			case GE_CMD_CLUTADDR: r.clutaddr = op; break;
-			case GE_CMD_CLUTADDRUPPER: r.clutaddrupper = op; break;
-			case GE_CMD_LOADCLUT: {
-				const u32 blocks = ((data & 0x7F) == 0x40) ? 0x40 : (data & 0x3F);
-				if (!s.Mark((r.clutaddr & 0x00FFFFF0) | ((r.clutaddrupper << 8) & 0x0F000000), blocks * 32))
-					return false;
-				break;
-			}
-			case GE_CMD_PRIM:
-				if (!OvlMarkDraw(s, r, data & 0xFFFF, true))
-					return false;
-				OvlAdvance(r, data & 0xFFFF);
-				break;
-			case GE_CMD_BEZIER:
-			case GE_CMD_SPLINE: {
-				const int count = (data & 0xFF) * ((data >> 8) & 0xFF);
-				if (!OvlMarkDraw(s, r, count, true))
-					return false;
-				OvlAdvance(r, count);
-				break;
-			}
-			case GE_CMD_BOUNDINGBOX:
-				if (!OvlMarkDraw(s, r, data & 0xFFFF, false))
-					return false;
-				OvlAdvance(r, data & 0xFFFF);
-				break;
-			case GE_CMD_TRANSFERSTART:
-				s.abort = GeWorker::OVA_TRANSFER;  // the GE writes memory: not covered
-				return false;
-			case GE_CMD_JUMP: {
-				const u32 target = OvlRelAddr(r, data & 0x00FFFFFC);
-				if (!branchTo(target, ok)) {
-					if (!ok)
-						return false;
-					stop = true;
-				}
-				next = target;
-				break;
-			}
-			case GE_CMD_BJUMP: {
-				const u32 target = OvlRelAddr(r, data & 0x00FFFFFC);
-				if (branchTo(target, ok))
-					todo.push_back(Path{ target, r, op });
-				else if (!ok)
-					return false;
-				break;
-			}
-			case GE_CMD_CALL: {
-				const u32 target = OvlRelAddr(r, data & 0x00FFFFFC);
-				if (r.stackptr >= 32) {
-					s.abort = GeWorker::OVA_STACK;
-					return false;
-				}
-				r.stack[r.stackptr][0] = p.pc + 4;
-				r.stack[r.stackptr][1] = r.offsetAddr;
-				r.stackptr++;
-				next = target;
-				break;
-			}
-			case GE_CMD_RET:
-				if (r.stackptr > 0) {
-					r.stackptr--;
-					r.offsetAddr = r.stack[r.stackptr][1];
-					next = r.stack[r.stackptr][0] & 0x0FFFFFFF;
-				}
-				break;
-			case GE_CMD_END:
-				if ((p.prev >> 24) == GE_CMD_SIGNAL) {
-					if (((p.prev >> 16) & 0xFF) >= 0x10) {
-						s.abort = GeWorker::OVA_SIGFLOW;  // signal jump/call/ret
-						return false;
-					}
-				} else {
-					stop = true;  // after FINISH (or alone): the list ends
-				}
-				break;
-			default:
-				if (cmd >= GE_CMD_TEXADDR0 && cmd < GE_CMD_TEXADDR0 + 8)
-					r.texaddr[cmd - GE_CMD_TEXADDR0] = op;
-				else if (cmd >= GE_CMD_TEXBUFWIDTH0 && cmd < GE_CMD_TEXBUFWIDTH0 + 8)
-					r.texbufw[cmd - GE_CMD_TEXBUFWIDTH0] = op;
-				else if (cmd >= GE_CMD_TEXSIZE0 && cmd < GE_CMD_TEXSIZE0 + 8)
-					r.texsize[cmd - GE_CMD_TEXSIZE0] = op;
-				break;
-			}
-			p.prev = op;
-			if (stop)
-				break;
-			p.pc = next;
-		}
-		if (needEnd) {
-			if (haveEnd && !(*end == p.r)) {
-				s.abort = GeWorker::OVA_DIVERGE;
-				return false;
-			}
-			*end = p.r;
-			haveEnd = true;
-		}
-	}
-	if (needEnd && !haveEnd)
-		*end = start;
-	return true;
-}
-
 void GPUCommon::DebugDumpLists(FILE *f) {
 	fprintf(f, "GE lists (id state pc stall startpc stackptr interrupted pending):\n");
 	for (int i = 0; i < DisplayListMaxCount; i++) {
@@ -1633,59 +1236,8 @@ void GPUCommon::DebugDumpLists(FILE *f) {
 		(unsigned long long)drawCompleteTicks, (unsigned long long)CoreTiming::GetTicks());
 }
 
-static void OvlResetCompleted(void *ctx) {
-	((GPUCommon *)ctx)->OverlapResetCompleted();
-}
-
-void GPUCommon::OverlapResetCompleted() {
-	// What sceGeDrawSync does once nothing is left to wait for, for the lists the early return left running.
-	for (int id : g_ovlPendingIds) {
-		if (dls[id].state == PSP_GE_DL_STATE_COMPLETED)
-			dls[id].state = PSP_GE_DL_STATE_NONE;
-	}
-	g_ovlPendingIds.clear();
-}
-
-bool GPUCommon::OverlapTryArm() {
-	if (!GeWorker::OverlapEnabled())
-		return false;
-	const double start = time_now_d();
-	if (!GeWorker::IsBusy()) {
-		GeWorker::OnOverlapSync(GeWorker::OVA_IDLE, 0.0, 0);
-		return false;
-	}
-	if (g_ovlLists.empty()) {
-		GeWorker::OnOverlapSync(GeWorker::OVA_NOLISTS, 0.0, 0);
-		return false;
-	}
-	static OvlScan s;
-	memset(s.bits, 0, sizeof(s.bits));
-	s.commands = 0;
-	s.abort = GeWorker::OVA_ARMED;
-	OvlRegs regs = g_ovlStartRegs;
-	for (size_t i = 0; i < g_ovlLists.size(); i++) {
-		const OvlList &l = g_ovlLists[i];
-		regs.offsetAddr = l.regs.offsetAddr;
-		regs.stackptr = l.regs.stackptr;
-		memcpy(regs.stack, l.regs.stack, sizeof(regs.stack));
-		OvlRegs end;
-		if (!OvlScanList(s, l, regs, &end, i + 1 < g_ovlLists.size())) {
-			GeWorker::OnOverlapSync(s.abort, (time_now_d() - start) * 1000.0, 0);
-			return false;
-		}
-		regs = end;
-	}
-	int pages = 0;
-	for (int w = 0; w < GeWorker::OVERLAP_WORDS; w++)
-		pages += __builtin_popcount(s.bits[w]);
-	g_ovlPendingIds.clear();
-	for (const OvlList &l : g_ovlLists)
-		g_ovlPendingIds.push_back(l.id);
-	GeWorker::OverlapArm(s.bits, &OvlResetCompleted, this);
-	GeWorker::OnOverlapSync(GeWorker::OVA_ARMED, (time_now_d() - start) * 1000.0, pages);
-	return true;
-}
-
+// This is now called when coreState == CORE_RUNNING_GE, in addition to from the various sceGe commands.
+// DavPSP: with the GE thread on, the work is posted to it (see GPU/GeWorker.h), except while debugging or recording.
 DLResult GPUCommon::ProcessDLQueue() {
 	if (GeWorker::Enabled() && !GeWorker::OnWorker()) {
 		GeWorker::Barrier("ProcessDLQueue");
@@ -1698,7 +1250,6 @@ DLResult GPUCommon::ProcessDLQueue() {
 			return result;
 		}
 		if (!resumingFromDebugBreak_ && !ShouldSplitOverGe() && !recorder_.IsActive() && !dumpNextFrame_ && !dumpThisFrame_) {
-			OverlapCapture();
 			GeWorker::Post(&RunDLQueueOnGeThread, this, CoreTiming::GetTicks());
 			return DLResult::Done;
 		}

@@ -358,17 +358,17 @@ protected:
 	int cyclesExecuted;
 
 	bool resumingFromDebugBreak_ = false;
-	// DAVPSP_OVERLAP (GPUCommon.cpp): what the GE thread was given at a post; the early sceGeDrawSync.
-	void OverlapCapture();
 public:
-	bool OverlapTryArm();
 	// TEMPORARY diagnostics (hang report, watchdog thread, unsynchronized reads): every list's state, pc, stall.
 	void DebugDumpLists(FILE *f);
-	void OverlapResetCompleted();
 protected:
 	// DavPSP GE thread: the next ProcessDLQueue continues a list after sceGeListUpdateStallAddr and runs on the
 	// emulation thread (set in UpdateStall).
 	bool runStallInline_ = false;
+	// DAVPSP_STALLASYNC=4 (GPUCommon.cpp): whether this stall update may go to the GE thread without waiting.
+	bool StallAsyncSafe(int listid, u32 segStart, u32 segBytes, bool segKnown);
+	uint64_t stallAsyncBarrier_ = ~0ULL;  // GeWorker::BarrierCount() at the last update that did not wait
+	int stallAsyncList_ = -1;             // its list
 	bool dumpNextFrame_ = false;
 	bool dumpThisFrame_ = false;
 	bool useFastRunLoop_ = false;

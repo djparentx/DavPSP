@@ -215,7 +215,6 @@ public:
 
 	bool bFastMemory;
 	int iCpuCore;
-	bool bCheckForNewVersion;
 	bool bForceLagSync;
 	bool bFuncReplacements;
 	bool bHideSlowWarnings;
@@ -690,11 +689,6 @@ public:
 
 	Path mountRoot;  // Actually, mount as host0. keeping consistent with headless args.
 
-	// Data for upgrade prompt
-	std::string sUpgradeMessage;  // The actual message from the server is currently not used, need a translation mechanism. So this just acts as a flag.
-	std::string sUpgradeVersion;
-	std::string sDismissedVersion;
-
 	void Load(const char *iniFileName = nullptr, const char *controllerIniFilename = nullptr);
 	bool Save(const char *saveReason);
 	void Reload();
@@ -716,12 +710,6 @@ public:
 	void SetSearchPath(const Path &path);
 
 	void UpdateIniLocation(const char *iniFileName = nullptr, const char *controllerIniFilename = nullptr);
-
-	bool SupportsUpgradeCheck() const;
-	void CheckForUpdate();
-	void VersionJsonDownloadCompleted(http::Request &download);
-	void DismissUpgrade();
-	bool ShowUpgradeReminder();
 
 	void GetReportingInfo(UrlEncoder &data) const;
 

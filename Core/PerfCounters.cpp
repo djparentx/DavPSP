@@ -312,6 +312,14 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 		GeWorker::TakeStallStats(&stallCalls, &stallBusy, &stallPending);
 		fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  busy/s=%.0f pending/s=%.0f mode=%d\n", t, "stallq", "-", stallCalls / s, "-", "-",
 			stallBusy / s, stallPending / s, GeWorker::StallAsyncMode());
+		if (GeWorker::StallAsyncMode() == 4) {
+			unsigned int w[GeWorker::S4W_COUNT];
+			GeWorker::TakeStall4Stats(w);
+			fprintf(f, "%7.1f %-6s %4s %9.0f %9s %6s  segment/s=%.0f command/s=%.0f interrupt/s=%.0f list/s=%.0f posted/s=%.0f otherlist/s=%.0f\n",
+				t, "stall4", "-", (w[0] + w[1] + w[2] + w[3] + w[4] + w[5]) / s, "-", "-",
+				w[GeWorker::S4W_SEGMENT] / s, w[GeWorker::S4W_COMMAND] / s, w[GeWorker::S4W_INTERRUPT] / s, w[GeWorker::S4W_LIST] / s,
+				w[GeWorker::S4W_POSTED] / s, w[GeWorker::S4W_OTHERLIST] / s);
+		}
 	}
 }
 
@@ -350,14 +358,13 @@ static FILE *DetailLog() {
 			unlink(CRASH_PATH);
 			InstallCrashReport();
 			g_gpuStepCallback = &OnGpuStep;
-			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 or 2): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode.\n");
+			fprintf(detailLog, "# gebar: GE thread barriers (only with DAVPSP_GE_THREAD=1), top 15 by wait: count = calls/s, ms = ms/s the emulation thread waited for the GE thread there, pct = %% of all waits, busy/s = calls that found the GE thread busy, site. gework: count = list runs posted to the GE thread per second, ms = GE thread busy ms/s, total wait ms/s, queued/s = jobs queued without waiting (InvalidateCache), ms per job. stallq (DAVPSP_STALLASYNC=1 to 4): count = stall updates that did not wait for the GE thread per second, busy/s = of those, the GE thread was still running earlier work, pending/s = of those, GE interrupts were still undelivered, mode. stall4 (mode 4): count = stall updates that waited instead per second, by reason: segment = first update, wrapped or over 64 KB; command = SIGNAL/FINISH/END/CALL/JUMP/BJUMP/RET/TRANSFERSTART released; interrupt = a GE interrupt not yet delivered; list = not waiting at the old stall; posted = GE thread busy with work queued after a barrier; otherlist = GE thread busy with another list.\n");
 			fprintf(detailLog, "# gpupass: GPU time per Vulkan step from timestamp queries, top 15 by GPU ms per second: count = steps/s, ms = GPU ms/s, pct = %% of GPU time, draws/s, step (type, tag, framebuffer, render area/size, L: load and S: store for color/depth/stencil, K keep C clear D don't care, S store). '-' line: frames/s, total GPU ms/s, ms per frame, distinct steps.\n");
 			fprintf(detailLog, "# DavPSP detail log. hle: top syscalls by time per second. interp: instructions the JIT hands to the interpreter, per second; ms = time spent in the interpreter function per second (counter ticks, includes the timing overhead); pfx = how many of those ran with a VFPU S/T/D prefix set.\n");
 			fprintf(detailLog, "# flush: draw flushes per second by the GE command that caused them. fsite: flushes outside the GE command loop per second by the native function that called Flush (pct = %% of those flushes). prim: prims per second by type. texhsh: top texture hash format/size by bytes. gesync: sceGeListSync/sceGeDrawSync calls and ms per second.\n");
 			fprintf(detailLog, "# ovl (DAVPSP_OVLPROBE=1): windows from sceGeDrawSync (mode 0, GE finished) to the next sceGeListEnQueue/UpdateStallAddr, with the pages the GE read write-protected. count = windows/s, ms = avg window length, pct = %% of windows the CPU wrote into that type before the window ended, type (any = first of all types), safe = avg ms before the first write (window length if none), first = avg ms to the first write when there was one, pages = avg pages protected. '=' line: windows/s, ms to protect, runs = mprotect runs, faults = writes caught per window, histogram of 'any' safe ms over the interval.\n");
 			fprintf(detailLog, "# jit: '=' line: count = blocks compiled/s, ms = ms/s in the JIT compiler, pct = %% of compiles of an address already compiled this run, addrs/s = distinct addresses, blocks_run = distinct addresses compiled this run. jitadr: top 6 compiled addresses this interval (count/s, run = times compiled this run, function). jitinv: top 6 InvalidateICache callers by blocks destroyed (count = calls/s, blocks/s, native caller). fasttrig in the config line = DAVPSP_FASTTRIG.\n");
 			fprintf(detailLog, "# ovlsim (DAVPSP_OVLPROBE=1): overlap model per window: count = windows/s, ms = avg sceGeDrawSync wait (call to GE finished), pct = %% of that wait the model saves, delay = avg ms the CPU would wait for the GE to pass a page it writes, saved = avg ms saved per frame, waits = writes that had to wait, writes = pages first-written in the window, histogram of saved ms. Uses the GE read times of the serial run (GE thread not slowed by the CPU running alongside).\n");
-			fprintf(detailLog, "# overlap (DAVPSP_OVERLAP=1): count = sceGeDrawSync (mode 0)/s, ms = ms/s CPU writes waited for the GE thread, pct = %% of syncs that returned early, scan = avg ms scanning per sync, arm = avg ms protecting, pages/runs per early sync, waits/s = CPU writes that waited, gewrites/s = GE thread writes to protected pages, rel_busy/s = windows a GE call ended with the GE still busy, rel = avg ms to release, then syncs that did not return early: idle/s = GE already done, nolists/s, and abort counts by reason.\n");
 			fprintf(detailLog, "# hang: with no frame for 2 s, /opt/davpsp/davpsp_hang.txt (last 64 syscalls with arguments and results, syscall counts over the last 2 s, GE lists, GE thread).\n");
 			fprintf(detailLog, "# crash: a signal nobody handles (SIGSEGV/SIGBUS not handled by the fault handler, SIGILL, SIGABRT, SIGTRAP, SIGFPE) writes /opt/davpsp/davpsp_crash.txt: signal, address, thread, registers, frame-pointer backtrace with names, guest PC when in JIT code.\n");
 			fprintf(detailLog, "# rtcspin (sceRtcGetCurrentTick): top 4 callers: count = calls/s, pct = %% of all calls, caller (return address), spin/s = calls that idled to the next event (DAVPSP_RTCSPIN, cap in us, default 20, 0 = off), gapcyc = avg PSP cycles from its previous call returning to this call (spin needs 4 in a row under 3000). '=' line: calls/s, pct = %% of calls that idled, idled_psp_ms/s = PSP time skipped per second. Guest code of the top callers and hot functions: /opt/davpsp/davpsp_guest.txt (written once, at 20 s).\n");
@@ -1589,8 +1596,8 @@ static void WriteHangReport(double sinceFlip) {
 	fprintf(h, "no frame for %.1f s\n", sinceFlip);
 	if (currentMIPS)
 		fprintf(h, "guest pc %08x ra %08x thread %d\n", currentMIPS->pc, currentMIPS->r[MIPS_REG_RA], __KernelGetCurThread());
-	fprintf(h, "GE thread: enabled %d busy %d deferred %d stallasync %d overlap %d\n", GeWorker::Enabled() ? 1 : 0, GeWorker::IsBusy() ? 1 : 0,
-		GeWorker::HasDeferred() ? 1 : 0, GeWorker::StallAsyncMode(), GeWorker::OverlapEnabled() ? 1 : 0);
+	fprintf(h, "GE thread: enabled %d busy %d deferred %d stallasync %d\n", GeWorker::Enabled() ? 1 : 0, GeWorker::IsBusy() ? 1 : 0,
+		GeWorker::HasDeferred() ? 1 : 0, GeWorker::StallAsyncMode());
 	if (gpu)
 		gpu->DebugDumpLists(h);
 	const uint32_t n = traceNext.load(std::memory_order_acquire);
@@ -2413,17 +2420,6 @@ static void WriteDiagLog(float fps, float speed, float presAvg, float presMax, f
 		WriteOvl(f, t, secs);
 		WriteRtc(f, t, secs);
 		WriteJit(f, t, secs);
-		if (GeWorker::OverlapEnabled()) {
-			GeWorker::OverlapStats o;
-			GeWorker::TakeOverlapStats(&o);
-			const double w = o.reasons[GeWorker::OVA_ARMED] ? (double)o.reasons[GeWorker::OVA_ARMED] : 1.0;
-			fprintf(f, "%7.1f %-6s %4s %9.1f %9.2f %6.1f  %-8s scan=%.2fms arm=%.2fms pages=%.0f runs=%.0f waits/s=%.1f wait=%.2fms/s gewrites/s=%.1f rel_busy/s=%.1f rel=%.2fms idle/s=%.1f nolists/s=%.1f limit=%u sigflow=%u transfer=%u badaddr=%u diverge=%u stack=%u\n",
-				t, "overlap", "=", o.syncs / secs, o.waitMs / secs, o.syncs ? o.reasons[GeWorker::OVA_ARMED] * 100.0 / o.syncs : 0.0, "early",
-				o.scanMs / (o.syncs ? o.syncs : 1), o.armMs / w, o.pages / w, o.runs / w, o.waits / secs, o.waitMs / secs, o.workerWrites / secs,
-				o.releasesBusy / secs, o.releaseMs / w, o.reasons[GeWorker::OVA_IDLE] / secs, o.reasons[GeWorker::OVA_NOLISTS] / secs,
-				o.reasons[GeWorker::OVA_LIMIT], o.reasons[GeWorker::OVA_SIGFLOW], o.reasons[GeWorker::OVA_TRANSFER], o.reasons[GeWorker::OVA_BADADDR],
-				o.reasons[GeWorker::OVA_DIVERGE], o.reasons[GeWorker::OVA_STACK]);
-		}
 		WriteGpuSteps(f, t, secs);
 		WriteGeBarriers(f, t, secs);
 		WriteHotPc(f, t);

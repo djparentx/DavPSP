@@ -1858,12 +1858,6 @@ u32 GPUCommonHW::DrawSync(int mode) {
 		gpuStats.numDrawSyncs++;
 		return PSP_GE_LIST_DRAWING;
 	}
-	if (mode == 0 && OverlapTryArm()) {
-		// DAVPSP_OVERLAP: the GE thread runs on; the pages it will read are write-protected (see GeWorker.h). What a
-		// waiting DrawSync does after the GE is done (FlushQueuedDepth, freeing completed lists) happens there.
-		GeWorker::Queue([this]() { drawEngineCommon_->FlushQueuedDepth(); });
-		return 0;
-	}
 	if (mode == 0)
 		perf::OnOvlSyncCall();  // TEMPORARY diagnostics (DAVPSP_OVLPROBE)
 	GeWorker::Barrier("DrawSync");
