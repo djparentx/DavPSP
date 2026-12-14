@@ -10,6 +10,7 @@
 #include "Common/Log.h"
 #include "Common/GPU/Shader.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
+#include "Common/System/PerfTimes.h"
 #include "Common/GPU/Vulkan/VulkanDebug.h"
 #include "Common/StringUtils.h"
 
@@ -831,6 +832,16 @@ VkResult VulkanContext::CreateDevice(int physical_device) {
 	allocatorInfo.physicalDevice = physical_devices_[physical_device_];
 	allocatorInfo.device = device_;
 	allocatorInfo.instance = instance_;
+	// TEMPORARY diagnostics (hitch columns): count new device memory blocks.
+	static const VmaDeviceMemoryCallbacks vmaMemoryCallbacks = {
+		[](VmaAllocator, uint32_t, VkDeviceMemory, VkDeviceSize size, void *) {
+			perf::g_vmaBlocks.fetch_add(1, std::memory_order_relaxed);
+			perf::g_vmaBlockBytes.fetch_add((uint64_t)size, std::memory_order_relaxed);
+		},
+		nullptr,
+		nullptr,
+	};
+	allocatorInfo.pDeviceMemoryCallbacks = &vmaMemoryCallbacks;
 	VkResult result = vmaCreateAllocator(&allocatorInfo, &allocator_);
 	_assert_(result == VK_SUCCESS);
 	_assert_(allocator_ != VK_NULL_HANDLE);

@@ -71,6 +71,9 @@ static thread_local bool t_onWorker;
 static std::mutex g_deferLock;
 static std::vector<std::function<void()>> g_deferred;
 static std::atomic<bool> g_hasDeferred{ false };
+// Deferred calls queued and not yet finished running. g_hasDeferred goes false when DrainDeferred takes the calls,
+// before they run; HasDeferred needs "not yet run" (a GE interrupt is raised only when its call runs).
+static std::atomic<int> g_deferOutstanding{ 0 };
 
 struct BarrierTally {
 	unsigned int calls = 0;
@@ -130,7 +133,7 @@ double TakeFrameBarrierMs() {
 }
 
 bool HasDeferred() {
-	return g_hasDeferred.load(std::memory_order_acquire);
+	return g_deferOutstanding.load(std::memory_order_acquire) > 0;
 }
 
 void OnStallAsync(bool busy, bool pending) {
@@ -359,6 +362,7 @@ bool OnWorker() {
 void Defer(std::function<void()> fn) {
 	std::lock_guard<std::mutex> guard(g_deferLock);
 	g_deferred.push_back(std::move(fn));
+	g_deferOutstanding.fetch_add(1, std::memory_order_release);
 	g_hasDeferred.store(true, std::memory_order_release);
 }
 
@@ -371,8 +375,10 @@ void DrainDeferred() {
 		calls.swap(g_deferred);
 		g_hasDeferred.store(false, std::memory_order_release);
 	}
-	for (auto &fn : calls)
+	for (auto &fn : calls) {
 		fn();
+		g_deferOutstanding.fetch_sub(1, std::memory_order_release);
+	}
 }
 
 void Barrier(const char *who) {
@@ -411,6 +417,7 @@ void Stop() {
 	lk.unlock();
 	// Calls deferred by the last work would schedule CoreTiming events after shutdown: drop them.
 	std::lock_guard<std::mutex> guard(g_deferLock);
+	g_deferOutstanding.fetch_sub((int)g_deferred.size(), std::memory_order_release);
 	g_deferred.clear();
 	g_hasDeferred.store(false, std::memory_order_release);
 }

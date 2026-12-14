@@ -18,6 +18,7 @@
 // Header only, so Common does not need to link against Core.
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 
 #ifndef _WIN32
@@ -65,6 +66,27 @@ struct GpuStepDepth {
 };
 inline void (*g_gpuStepDepthCallback)(const char *description, const GpuStepDepth &d) = nullptr;
 inline void (*g_gpuDepthReadCallback)(const char *storedByDescription, bool read) = nullptr;
+
+// TEMPORARY diagnostics (hitch columns): parts of Vulkan texture builds, any thread. Taken per host frame by
+// Core/PerfCounters. createNs = image create (vmaCreateImage and view), pushNs = upload buffer space, decodeNs = decode
+// into it. vmaBlocks/vmaBlockBytes = new device memory blocks VMA allocated (any resource).
+inline std::atomic<uint64_t> g_texCreateNs{ 0 };
+inline std::atomic<uint64_t> g_texPushNs{ 0 };
+inline std::atomic<uint64_t> g_texDecodeNs{ 0 };
+inline std::atomic<uint32_t> g_vmaBlocks{ 0 };
+inline std::atomic<uint64_t> g_vmaBlockBytes{ 0 };
+
+inline uint64_t NowNs() {
+	return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// Adds the scope's duration to an accumulator.
+struct NsScope {
+	std::atomic<uint64_t> &acc;
+	const uint64_t start;
+	explicit NsScope(std::atomic<uint64_t> &a) : acc(a), start(NowNs()) {}
+	~NsScope() { acc.fetch_add(NowNs() - start, std::memory_order_relaxed); }
+};
 
 // VulkanRenderManager::BindFramebufferAsRenderTarget (GE or emulation thread): rebinds of the framebuffer already being
 // rendered (with the number of step commands they scan) and binds that start a new render step.

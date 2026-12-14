@@ -287,6 +287,8 @@ static void OnGpuDepthRead(const char *storedByDescription, bool read) {
 }
 
 // GE thread (DAVPSP_GE_THREAD=1): barriers by site, top 15 by ms waited; then posts and GE thread run time.
+// TEMPORARY diagnostics: per-second totals of texture build parts (texbld line), summed per host frame in OnHostFrame.
+static uint64_t secTexCount, secTexNs, secCreateNs, secPushNs, secDecodeNs, secVmaBytes, secVmaBlocks;
 static void WriteGeBarriers(FILE *f, double t, double s) {
 	if (!GeWorker::Enabled())
 		return;
@@ -317,6 +319,10 @@ static void WriteGeBarriers(FILE *f, double t, double s) {
 		GeWorker::TakeSpinStats(&wakes, &spinHits, &spinMs);
 		fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  spin/s=%.0f spin_us=%d\n", t, "gespin", "-", wakes / s, spinMs / s, "-", spinHits / s, GeWorker::SpinUs());
 	}
+	// TEMPORARY diagnostics: texture builds per second (texbld): count = builds/s, ms = build ms/s, then the parts ms/s and new VMA blocks/s.
+	fprintf(f, "%7.1f %-6s %4s %9.0f %9.2f %6s  create_ms=%.2f push_ms=%.2f dec_ms=%.2f vma/s=%.1f vma_mb/s=%.1f\n", t, "texbld", "-", secTexCount / s, secTexNs / 1000000.0 / s, "-",
+		secCreateNs / 1000000.0 / s, secPushNs / 1000000.0 / s, secDecodeNs / 1000000.0 / s, secVmaBlocks / s, secVmaBytes / 1048576.0 / s);
+	secTexCount = secTexNs = secCreateNs = secPushNs = secDecodeNs = secVmaBytes = secVmaBlocks = 0;
 	{
 		unsigned int segCalls = 0, segWrap = 0, segHashed = 0, segRewrite = 0;
 		unsigned long long segBytes = 0;
@@ -2108,6 +2114,8 @@ static void WriteHleAndInterp(FILE *f, double t, double intervalSec) {
 // TEMPORARY diagnostics (hitch columns): texture builds in the host frame that just ended (taken in OnHostFrame).
 static uint32_t hitchTexCount, hitchTexFormats;
 static uint64_t hitchTexPixels, hitchTexNs, hitchTexMaxNs;
+static uint64_t hitchCreateNs, hitchPushNs, hitchDecodeNs, hitchVmaBytes;
+static uint32_t hitchVmaBlocks;
 
 // A host frame took longer than HITCH_MS: log its largest profiler categories.
 static void WriteHitch(double frameMs, double barrierMs) {
@@ -2144,7 +2152,7 @@ static void WriteHitch(double frameMs, double barrierMs) {
 	// Textures built and emulation-thread barrier waits in this host frame (TEMPORARY diagnostics). The counters are
 	// taken every host frame in OnHostFrame; these are the values for the frame that just ended.
 	{
-		char tex[160];
+		char tex[256];
 		std::string fmts;
 		for (int i = 0; i < 32; i++) {
 			if (hitchTexFormats & (1u << i)) {
@@ -2153,8 +2161,9 @@ static void WriteHitch(double frameMs, double barrierMs) {
 				fmts += std::to_string(i);
 			}
 		}
-		snprintf(tex, sizeof(tex), " tex=%u kpx=%.0f tex_ms=%.1f tex_max=%.1f fmt=%s gebar_ms=%.1f", hitchTexCount, hitchTexPixels / 1000.0,
-			hitchTexNs / 1000000.0, hitchTexMaxNs / 1000000.0, fmts.empty() ? "-" : fmts.c_str(), barrierMs);
+		snprintf(tex, sizeof(tex), " tex=%u kpx=%.0f tex_ms=%.1f tex_max=%.1f fmt=%s gebar_ms=%.1f create_ms=%.1f push_ms=%.1f dec_ms=%.1f vma=%u/%.0fMB", hitchTexCount, hitchTexPixels / 1000.0,
+			hitchTexNs / 1000000.0, hitchTexMaxNs / 1000000.0, fmts.empty() ? "-" : fmts.c_str(), barrierMs, hitchCreateNs / 1000000.0, hitchPushNs / 1000000.0,
+			hitchDecodeNs / 1000000.0, hitchVmaBlocks, hitchVmaBytes / 1048576.0);
 		top += tex;
 	}
 	fprintf(f, "%7.1f %-6s %4s %9s %9.2f %6s  %s\n", LogTime(), "hitch", "-", "-", frameMs, "-", top.c_str());
@@ -2741,6 +2750,18 @@ void OnHostFrame() {
 		hitchTexNs = texBuildNs.exchange(0, std::memory_order_relaxed);
 		hitchTexMaxNs = texBuildMaxNs.exchange(0, std::memory_order_relaxed);
 		hitchTexFormats = texBuildFormats.exchange(0, std::memory_order_relaxed);
+		hitchCreateNs = g_texCreateNs.exchange(0, std::memory_order_relaxed);
+		hitchPushNs = g_texPushNs.exchange(0, std::memory_order_relaxed);
+		hitchDecodeNs = g_texDecodeNs.exchange(0, std::memory_order_relaxed);
+		hitchVmaBlocks = g_vmaBlocks.exchange(0, std::memory_order_relaxed);
+		hitchVmaBytes = g_vmaBlockBytes.exchange(0, std::memory_order_relaxed);
+		secTexCount += hitchTexCount;
+		secTexNs += hitchTexNs;
+		secCreateNs += hitchCreateNs;
+		secPushNs += hitchPushNs;
+		secDecodeNs += hitchDecodeNs;
+		secVmaBlocks += hitchVmaBlocks;
+		secVmaBytes += hitchVmaBytes;
 		const double barrierMs = GeWorker::TakeFrameBarrierMs();
 		if (frameMs > HITCH_MS && frameMs > 2.0 * lastIntervalHostFrameMs)
 			WriteHitch(frameMs, barrierMs);

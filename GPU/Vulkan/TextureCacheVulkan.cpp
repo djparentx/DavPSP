@@ -31,6 +31,7 @@
 #include "Common/System/OSD.h"
 #include "Common/StringUtils.h"
 #include "Common/TimeUtil.h"
+#include "Common/System/PerfTimes.h"
 #include "Common/GPU/Vulkan/VulkanBarrier.h"
 #include "Common/GPU/Vulkan/VulkanContext.h"
 #include "Common/GPU/Vulkan/VulkanImage.h"
@@ -781,7 +782,11 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 	VulkanTexture *image = entry->vkTex;
 
 	VulkanBarrierBatch barrier;
-	bool allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, imageLayout, usage, &barrier, mapping);
+	bool allocSuccess;
+	{
+		perf::NsScope createTime(perf::g_texCreateNs);  // TEMPORARY diagnostics (hitch columns)
+		allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, imageLayout, usage, &barrier, mapping);
+	}
 	barrier.Flush(cmdInit);
 	if (!allocSuccess && !lowMemoryMode_) {
 		WARN_LOG_REPORT(Log::G3D, "Texture cache ran out of GPU memory; switching to low memory mode");
@@ -807,7 +812,10 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 		plan.scaleFactor = 1;
 		actualFmt = dstFmt;
 
-		allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &barrier, mapping);
+		{
+			perf::NsScope createTime(perf::g_texCreateNs);  // TEMPORARY diagnostics (hitch columns)
+			allocSuccess = image->CreateDirect(plan.createW, plan.createH, plan.depth, plan.levelsToCreate, actualFmt, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, &barrier, mapping);
+		}
 		barrier.Flush(cmdInit);
 	}
 
@@ -866,6 +874,7 @@ void TextureCacheVulkan::BuildTexture(TexCacheEntry *const entry) {
 				saveData.resize(sz);
 				data = &saveData[0];
 			} else {
+				perf::NsScope pushTime(perf::g_texPushNs);  // TEMPORARY diagnostics (hitch columns)
 				data = pushBuffer->Allocate(sz, pushAlignment, &texBuf, &bufferOffset);
 			}
 			LoadVulkanTextureLevel(*entry, (uint8_t *)data, lstride, srcLevel, lfactor, actualFmt);
@@ -991,6 +1000,7 @@ VkFormat TextureCacheVulkan::GetDestFormat(GETextureFormat format, GEPaletteForm
 }
 
 void TextureCacheVulkan::LoadVulkanTextureLevel(TexCacheEntry &entry, uint8_t *writePtr, int rowPitch, int level, int scaleFactor, VkFormat dstFmt) {
+	perf::NsScope decodeTime(perf::g_texDecodeNs);  // TEMPORARY diagnostics (hitch columns)
 	int w = gstate.getTextureWidth(level);
 	int h = gstate.getTextureHeight(level);
 
